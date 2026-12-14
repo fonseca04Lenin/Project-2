@@ -1,5 +1,6 @@
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta
 
 from flask import Blueprint, request, jsonify
@@ -15,6 +16,27 @@ from app.services.services import (
 logger = logging.getLogger(__name__)
 
 stock_data_bp = Blueprint('stock_data', __name__, url_prefix='/api')
+
+# Price lookups (Alpaca / yfinance) can hang indefinitely. Run them on a small
+# dedicated pool and give up after SEARCH_TIMEOUT_SECONDS so a slow upstream
+# can't tie up every gunicorn request thread and freeze the whole server.
+SEARCH_TIMEOUT_SECONDS = 8
+_search_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='search-lookup')
+
+
+def _lookup_search_data(symbol, alpaca_only):
+    if alpaca_only:
+        stock, api_used = get_stock_alpaca_only(symbol)
+    else:
+        stock, api_used = get_stock_with_fallback(symbol)
+
+    historical_data = None
+    if stock and stock.name and 'not found' not in stock.name.lower():
+        start_date = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
+        end_date = datetime.now().strftime("%Y-%m-%d")
+        historical_data = yahoo_finance_api.get_historical_data(symbol, start_date, end_date)
+
+    return stock, api_used, historical_data
 
 
 _COMPANY_NETWORK_LIBRARY = {
@@ -204,22 +226,21 @@ def search_stock():
     is_watchlist_request = request.headers.get('X-Request-Source') == 'watchlist' or \
                           request.referrer and 'dashboard' in request.referrer.lower()
 
-    if is_watchlist_request:
-        stock, api_used = get_stock_alpaca_only(symbol)
-        if not stock:
-            logger.warning("[WATCHLIST] Alpaca failed for %s, returning error (no Yahoo fallback)", symbol)
-            return jsonify({'error': f'Stock "{symbol}" not available via Alpaca API. Please check the symbol or try again later.'}), 404
-    else:
-        stock, api_used = get_stock_with_fallback(symbol)
+    future = _search_pool.submit(_lookup_search_data, symbol, bool(is_watchlist_request))
+    try:
+        stock, api_used, historical_data = future.result(timeout=SEARCH_TIMEOUT_SECONDS)
+    except FutureTimeoutError:
+        future.cancel()
+        logger.warning("[API] Price lookup for %s timed out after %ss", symbol, SEARCH_TIMEOUT_SECONDS)
+        return jsonify({'error': f'Price data for "{symbol}" is taking too long. Please try again.'}), 504
+
+    if is_watchlist_request and not stock:
+        logger.warning("[WATCHLIST] Alpaca failed for %s, returning error (no Yahoo fallback)", symbol)
+        return jsonify({'error': f'Stock "{symbol}" not available via Alpaca API. Please check the symbol or try again later.'}), 404
     if not stock:
         logger.warning("[API] Could not retrieve stock data for %s", symbol)
         return jsonify({'error': f'Stock "{symbol}" not found'}), 404
     if stock.name and 'not found' not in stock.name.lower():
-        yesterday_date = datetime.now() - timedelta(days=5)
-        start_date = yesterday_date.strftime("%Y-%m-%d")
-        end_date = datetime.now().strftime("%Y-%m-%d")
-        historical_data = yahoo_finance_api.get_historical_data(symbol, start_date, end_date)
-
         prev_close = 0.0
         if historical_data and len(historical_data) >= 2:
             prev_close = historical_data[-2]['close']
