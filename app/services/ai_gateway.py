@@ -32,8 +32,8 @@ logger = logging.getLogger(__name__)
 # Model config — change here to swap models across the whole app
 # ---------------------------------------------------------------------------
 GROK_MODEL = 'grok-3-fast'            # xAI chat completions (simple, fast)
-GROQ_MODEL = 'llama-3.3-70b-versatile'
-GEMINI_MODEL = 'gemini-1.5-flash'
+GROQ_MODEL = 'openai/gpt-oss-120b'
+GEMINI_MODEL = 'gemini-2.5-flash'
 
 _GROK_URL = 'https://api.x.ai/v1/chat/completions'
 _GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions'

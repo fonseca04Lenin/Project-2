@@ -6,9 +6,26 @@ import time
 import threading
 from collections import deque, defaultdict
 from typing import Dict, List
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import logging
 
 logger = logging.getLogger(__name__)
+
+# yfinance calls can stall for minutes (Yahoo throttles cloud IPs), and each
+# stalled call pins a gunicorn request thread. Run them on a small pool and stop
+# waiting after YAHOO_TIMEOUT_SECONDS so callers degrade instead of hanging.
+YAHOO_TIMEOUT_SECONDS = 6
+_yahoo_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='yahoo')
+
+
+def _call_yahoo(fn, label, default):
+    future = _yahoo_pool.submit(fn)
+    try:
+        return future.result(timeout=YAHOO_TIMEOUT_SECONDS)
+    except FutureTimeoutError:
+        future.cancel()
+        logger.warning("[YAHOO] %s timed out after %ss", label, YAHOO_TIMEOUT_SECONDS)
+        return default
 
 # =============================================================================
 # IMPROVED CIRCUIT BREAKER - Per-Endpoint Tracking
@@ -702,6 +719,9 @@ class YahooFinanceAPI:
         if cached:
             return cached
 
+        return _call_yahoo(lambda: self._fetch_info(symbol, cache_key), f"info for {symbol}", {})
+
+    def _fetch_info(self, symbol, cache_key):
         try:
             stock = yf.Ticker(symbol)
             time.sleep(0.2)
@@ -725,6 +745,13 @@ class YahooFinanceAPI:
 
     def get_historical_data(self, symbol, start_date, end_date):
         """Get historical data"""
+        return _call_yahoo(
+            lambda: self._fetch_historical_data(symbol, start_date, end_date),
+            f"history for {symbol}",
+            None,
+        )
+
+    def _fetch_historical_data(self, symbol, start_date, end_date):
         try:
             stock = yf.Ticker(symbol)
             hist = stock.history(start=start_date, end=end_date)
