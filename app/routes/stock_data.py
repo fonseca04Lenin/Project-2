@@ -1,6 +1,5 @@
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta
 
 from flask import Blueprint, request, jsonify
@@ -8,6 +7,7 @@ from flask_login import current_user
 
 from app.services.stock import Stock
 from app.services.firebase_service import FirebaseService
+from app.utils.timeouts import run_with_timeout, LookupTimeout
 from app.services.services import (
     authenticate_request, yahoo_finance_api, company_info_service,
     get_stock_with_fallback, get_stock_alpaca_only, stock_symbol_index_service,
@@ -17,11 +17,18 @@ logger = logging.getLogger(__name__)
 
 stock_data_bp = Blueprint('stock_data', __name__, url_prefix='/api')
 
-# Price lookups (Alpaca / yfinance) can hang indefinitely. Run them on a small
-# dedicated pool and give up after SEARCH_TIMEOUT_SECONDS so a slow upstream
+# Price lookups (Alpaca / yfinance) can hang indefinitely. Run them off the
+# request thread and give up after LOOKUP_TIMEOUT_SECONDS so a slow upstream
 # can't tie up every gunicorn request thread and freeze the whole server.
-SEARCH_TIMEOUT_SECONDS = 8
-_search_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='search-lookup')
+LOOKUP_TIMEOUT_SECONDS = 8
+
+
+def _timed_price_lookup(symbol, label):
+    return run_with_timeout(lambda: get_stock_with_fallback(symbol), LOOKUP_TIMEOUT_SECONDS, f"{label} {symbol}")
+
+
+def _too_slow(symbol):
+    return jsonify({'error': f'Price data for "{symbol}" is taking too long. Please try again.'}), 504
 
 
 def _lookup_search_data(symbol, alpaca_only):
@@ -229,13 +236,12 @@ def search_stock():
     is_watchlist_request = request.headers.get('X-Request-Source') == 'watchlist' or \
                           request.referrer and 'dashboard' in request.referrer.lower()
 
-    future = _search_pool.submit(_lookup_search_data, symbol, bool(is_watchlist_request))
     try:
-        stock, api_used, historical_data = future.result(timeout=SEARCH_TIMEOUT_SECONDS)
-    except FutureTimeoutError:
-        future.cancel()
-        logger.warning("[API] Price lookup for %s timed out after %ss", symbol, SEARCH_TIMEOUT_SECONDS)
-        return jsonify({'error': f'Price data for "{symbol}" is taking too long. Please try again.'}), 504
+        stock, api_used, historical_data = run_with_timeout(
+            lambda: _lookup_search_data(symbol, bool(is_watchlist_request)),
+            LOOKUP_TIMEOUT_SECONDS, f"search {symbol}")
+    except LookupTimeout:
+        return _too_slow(symbol)
 
     if is_watchlist_request and not stock:
         logger.warning("[WATCHLIST] Alpaca failed for %s, returning error (no Yahoo fallback)", symbol)
@@ -653,7 +659,10 @@ def get_chart_data(symbol):
 @stock_data_bp.route('/company/<symbol>')
 def get_company_info(symbol):
     symbol = symbol.upper()
-    stock, api_used = get_stock_with_fallback(symbol)
+    try:
+        stock, api_used = _timed_price_lookup(symbol, 'company')
+    except LookupTimeout:
+        return _too_slow(symbol)
     if not stock:
         return jsonify({'error': f'Stock "{symbol}" not found'}), 404
 
@@ -698,7 +707,10 @@ def get_company_info(symbol):
 @stock_data_bp.route('/company/<symbol>/network')
 def get_company_network(symbol):
     symbol = symbol.upper()
-    stock, api_used = get_stock_with_fallback(symbol)
+    try:
+        stock, api_used = _timed_price_lookup(symbol, 'company network')
+    except LookupTimeout:
+        return _too_slow(symbol)
     if not stock:
         return jsonify({'error': f'Stock "{symbol}" not found'}), 404
 

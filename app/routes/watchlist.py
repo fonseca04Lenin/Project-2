@@ -3,6 +3,8 @@ from datetime import datetime
 
 from flask import Blueprint, request, jsonify, Response
 
+from app.utils.timeouts import run_with_timeout, LookupTimeout
+
 from app.services.services import (
     authenticate_request, ensure_watchlist_service, rate_limiter,
     get_stock_alpaca_only,
@@ -325,7 +327,10 @@ def get_watchlist_stock_details(symbol):
         logger.info("Found watchlist item for %s", symbol)
 
         logger.debug("[WATCHLIST] Using Alpaca-only for watchlist details: %s", symbol)
-        stock, api_used = get_stock_alpaca_only(symbol)
+        try:
+            stock, api_used = run_with_timeout(lambda: get_stock_alpaca_only(symbol), 8, f"watchlist details {symbol}")
+        except LookupTimeout:
+            return jsonify({'error': f'Price data for "{symbol}" is taking too long. Please try again.'}), 504
         if not stock:
             return jsonify({'error': f'Stock "{symbol}" not available via Alpaca API. Please check the symbol or try again later.'}), 404
 
