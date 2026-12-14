@@ -116,7 +116,10 @@ class RequestQueue:
         self.request_times = deque()
         self.priority_requests = deque()
         self.normal_requests = deque()
-        self._lock = threading.Lock()
+        # Reentrant: get_stats() holds the lock while calling can_make_request()
+        # and get_wait_time(), which take it again. A plain Lock deadlocked here and
+        # froze every Alpaca price lookup about a minute after each restart.
+        self._lock = threading.RLock()
         self.stats = {
             'total_requests': 0,
             'queued_requests': 0,
