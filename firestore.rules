@@ -1,60 +1,11 @@
 rules_version = '2';
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Helper function to check if user is authenticated
-    function isAuthenticated() {
-      return request.auth != null;
+    // Backend uses the Admin SDK, which bypasses these rules.
+    // No client reads Firestore directly, so deny all client access.
+    match /{document=**} {
+      allow read, write: if false;
     }
-    
-    // Helper function to check if user owns the resource
-    function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
-    }
-    
-    // ============================================================================
-    // USER DOCUMENTS
-    // ============================================================================
-    // Users can read and write their own user document
-    match /users/{userId} {
-      allow read, write: if isOwner(userId);
-      
-      // ============================================================================
-      // WATCHLIST COLLECTION (subcollection of users)
-      // ============================================================================
-      // Users can read and write their own watchlist items
-      match /watchlist/{stockId} {
-        allow read, write: if isOwner(userId);
-      }
-      
-      // ============================================================================
-      // ALERTS COLLECTION (subcollection of users)
-      // ============================================================================
-      // Users can read and write their own alerts
-      match /alerts/{alertId} {
-        allow read, write: if isOwner(userId);
-      }
-      
-      // ============================================================================
-      // METADATA COLLECTION (subcollection of users)
-      // ============================================================================
-      // Users can read and write their own metadata
-      match /metadata/{docId} {
-        allow read, write: if isOwner(userId);
-      }
-    }
-    
-    // ============================================================================
-    // CHAT CONVERSATIONS
-    // ============================================================================
-    // Users can read and write their own chat conversations
-    match /chat_conversations/{userId} {
-      allow read, write: if isOwner(userId);
-    }
-    
-    // ============================================================================
-    // DENY ALL OTHER ACCESS
-    // ============================================================================
-    // Any other paths are denied by default (no match = denied)
   }
 }
