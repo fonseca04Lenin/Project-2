@@ -14,17 +14,27 @@ logger = logging.getLogger(__name__)
 # yfinance calls can stall for minutes (Yahoo throttles cloud IPs), and each
 # stalled call pins a gunicorn request thread. Run them on a small pool and stop
 # waiting after YAHOO_TIMEOUT_SECONDS so callers degrade instead of hanging.
+# A stalled call keeps its pool thread busy even after we stop waiting, so after
+# any timeout we skip Yahoo for YAHOO_COOLDOWN_SECONDS instead of queueing more
+# calls behind the stuck ones.
 YAHOO_TIMEOUT_SECONDS = 6
+YAHOO_COOLDOWN_SECONDS = 120
 _yahoo_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='yahoo')
+_yahoo_skip_until = 0.0
 
 
 def _call_yahoo(fn, label, default):
+    global _yahoo_skip_until
+    if time.time() < _yahoo_skip_until:
+        return default
     future = _yahoo_pool.submit(fn)
     try:
         return future.result(timeout=YAHOO_TIMEOUT_SECONDS)
     except FutureTimeoutError:
         future.cancel()
-        logger.warning("[YAHOO] %s timed out after %ss", label, YAHOO_TIMEOUT_SECONDS)
+        _yahoo_skip_until = time.time() + YAHOO_COOLDOWN_SECONDS
+        logger.warning("[YAHOO] %s timed out after %ss; skipping Yahoo for %ss",
+                       label, YAHOO_TIMEOUT_SECONDS, YAHOO_COOLDOWN_SECONDS)
         return default
 
 # =============================================================================
@@ -679,6 +689,9 @@ class YahooFinanceAPI:
         if cached:
             return cached
 
+        return _call_yahoo(lambda: self._fetch_real_time_data(symbol, cache_key), f"price for {symbol}", None)
+
+    def _fetch_real_time_data(self, symbol, cache_key):
         try:
             stock = yf.Ticker(symbol)
             info = stock.info
@@ -847,6 +860,7 @@ class Stock:
             self.name = data['name']
             self.previous_price = self.price
             self.price = data['price']
+            self.prev_close = data.get('prev_close')
         else:
             self.name = f"Stock '{self.symbol}' not found"
 
@@ -955,9 +969,11 @@ class ImprovedAlpacaAPI:
 
                     if price:
                         name = self._get_company_name(symbol, timeout)
+                        prev_close = (data.get('prevDailyBar') or {}).get('c')
                         result = {
                             'name': name or symbol,
-                            'price': float(price)
+                            'price': float(price),
+                            'prev_close': float(prev_close) if prev_close else None,
                         }
                         print(f"[ALPACA] {symbol}: ${float(price):.2f}")
 
@@ -1059,9 +1075,11 @@ class ImprovedAlpacaAPI:
 
                     if price:
                         name = self._get_company_name(symbol, timeout)
+                        prev_close = (symbol_data.get('prevDailyBar') or {}).get('c')
                         result = {
                             'name': name or symbol,
-                            'price': float(price)
+                            'price': float(price),
+                            'prev_close': float(prev_close) if prev_close else None,
                         }
                         results[symbol] = result
 

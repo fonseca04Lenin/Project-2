@@ -31,7 +31,10 @@ def _lookup_search_data(symbol, alpaca_only):
         stock, api_used = get_stock_with_fallback(symbol)
 
     historical_data = None
-    if stock and stock.name and 'not found' not in stock.name.lower():
+    alpaca_prev_close = getattr(stock, 'prev_close', None) if stock else None
+    if alpaca_prev_close:
+        historical_data = [{'close': alpaca_prev_close}, {'close': stock.price}]
+    elif stock and stock.name and 'not found' not in stock.name.lower():
         start_date = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
         end_date = datetime.now().strftime("%Y-%m-%d")
         historical_data = yahoo_finance_api.get_historical_data(symbol, start_date, end_date)
@@ -659,12 +662,14 @@ def get_company_info(symbol):
 
     price_change_percent = 0
     price_change = 0
+    current_price = stock.price
+    prev_close = getattr(stock, 'prev_close', None)
     if info:
         current_price = info.get('currentPrice') or info.get('regularMarketPrice') or stock.price
-        prev_close = info.get('regularMarketPreviousClose') or info.get('previousClose')
-        if current_price and prev_close and prev_close != 0:
-            price_change = current_price - prev_close
-            price_change_percent = (price_change / prev_close) * 100
+        prev_close = info.get('regularMarketPreviousClose') or info.get('previousClose') or prev_close
+    if current_price and prev_close:
+        price_change = current_price - prev_close
+        price_change_percent = (price_change / prev_close) * 100
 
     if stock.name and 'not found' not in stock.name.lower():
         return jsonify({
