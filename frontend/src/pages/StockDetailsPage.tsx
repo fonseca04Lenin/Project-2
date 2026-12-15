@@ -1,761 +1,593 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { useNavigate, useParams, useLocation } from 'react-router-dom';
+// Stock page: big price with scrub-to-read chart, Sage insight, analyst
+// ratings, key stats, company profile, insider trades, news, StockTwits,
+// YouTube and the company network; side column for the watchlist position,
+// price alerts and notes.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../lib/api';
-import { useAuth, getAuthHeaders } from '../lib/auth';
-import { trackStockView, untrackStockView } from '../lib/socket';
-import { notify } from '../lib/notifications';
+import { cached } from '../lib/cache';
+import { useAuth } from '../lib/auth';
+import { useWatchlist } from '../lib/watchlist';
+import { useAlerts, isTriggered } from '../lib/alerts';
+import { usePrefs } from '../lib/prefs';
 import { events, EVT } from '../lib/events';
-import { StockChart } from '../components/chart/StockChart';
-import { WatchlistNotesSection } from '../components/notes/WatchlistNotes';
-import { API_BASE_URL } from '../config';
+import { notify } from '../lib/notifications';
+import { trackStockView, untrackStockView } from '../lib/socket';
+import { arrow, cleanCEO, compact, dash, fmt, itemPrice, num, pct, shortDate, timeAgo, usd } from '../lib/format';
+import { PriceChart, Bar, Range, RANGES, RANGE_LABEL, hoverLabel, Indicators } from '../components/chart/PriceChart';
+import { Ticker } from '../components/ui/Ticker';
+import { Seg, Ranges } from '../components/ui/Seg';
+import { Prose } from '../components/ui/Prose';
+import { Icon } from '../components/ui/Icon';
+import { NetworkGraph } from './CompanyNetworkPage';
 
-interface StockData {
-    symbol?: string;
-    name?: string;
-    price?: number;
-    percentageChange?: number;
-    priceChangePercent?: number;
-    priceChange?: number;
-    marketCap?: number | string;
-    peRatio?: number | string;
-    dividendYield?: number | string;
-    high52Week?: number;
-    low52Week?: number;
-    volume?: number;
-    description?: string;
-    ceo?: string;
-    headquarters?: string;
-    website?: string;
-    sector?: string;
-    industry?: string;
-    isInWatchlist?: boolean;
-    dateAdded?: string;
-    originalPrice?: number;
-    category?: string;
-    notes?: string;
-    date_added?: string;
-    original_price?: number;
-    price_change?: number;
-    percentage_change?: number;
+type Tab = 'ov' | 'news' | 'social' | 'videos' | 'network';
+type Period = '7d' | '1mo' | '6mo' | '1y';
+
+interface Stock {
+    symbol?: string; name?: string; price?: number; priceChange?: number; priceChangePercent?: number; percentageChange?: number;
+    marketCap?: number | string; peRatio?: number | string; dividendYield?: number | string; high52Week?: number; low52Week?: number;
+    volume?: number; description?: string; ceo?: string; headquarters?: string; website?: string; sector?: string; industry?: string;
 }
 
-interface NewsArticle {
-    link?: string;
-    url?: string;
-    title: string;
-    source?: string;
-    published_at?: string;
-    publishedAt?: string;
-    image_url?: string;
-    urlToImage?: string;
+/* ---------------- Sage insight ---------------- */
+function Insight({ symbol }: { symbol: string }) {
+    const { currentUser, authReady } = useAuth();
+    const [period, setPeriod] = useState<Period>('1mo');
+    const [data, setData] = useState<any>(null);
+    const [state, setState] = useState<'loading' | 'ok' | 'locked' | 'signin' | 'error'>('loading');
+    useEffect(() => {
+        if (!authReady) return;
+        let live = true;
+        setState('loading');
+        api.chat.stockInsight(symbol, period)
+            .then((d) => { if (live) { setData(d); setState('ok'); } })
+            .catch((e) => { if (live) setState(e?.status === 403 ? 'locked' : e?.status === 401 ? 'signin' : 'error'); });
+        return () => { live = false; };
+    }, [symbol, period, authReady, currentUser]);
+
+    const text: string = data?.ai_insight || '';
+    const first = text.split(/(?<=[.!?])\s+/)[0] || '';
+    const rest = text.slice(first.length).trim();
+    return (
+        <div className="insight">
+            <div className="row"><span className="sage">Sage insight</span>
+                <div style={{ marginLeft: 'auto' }}>
+                    <Seg label="Insight period" value={period} onChange={setPeriod} options={[{ value: '7d', label: '7D' }, { value: '1mo', label: '1M' }, { value: '6mo', label: '6M' }, { value: '1y', label: '1Y' }]} />
+                </div>
+            </div>
+            {state === 'loading' && <><div className="skel mt16" style={{ height: 26, width: '80%' }} /><div className="skel mt8" style={{ height: 16, width: '95%' }} /><div className="skel mt8" style={{ height: 16, width: '70%' }} /></>}
+            {state === 'locked' && (
+                <div className="lock mt16"><b>AI insight is part of Pro and Elite.</b><p>Get a plain-language read of how {symbol} has moved and why, for any period.</p>
+                    <button className="btn sm go" onClick={() => events.emit(EVT.UPGRADE_SHOW, { reason: 'Unlock AI insight on every stock page.' })}>See plans</button></div>
+            )}
+            {state === 'error' && <p className="muted mt16">The insight isn’t available right now.</p>}
+            {state === 'signin' && <div className="lock mt16"><b>Sign in for Sage’s read on {symbol}.</b><p>AI insight is part of Pro and Elite, with a 7-day free trial.</p><Link className="btn sm go" to="/?auth=signup">Create an account</Link></div>}
+            {state === 'ok' && (
+                <div className="rise">
+                    <h2><mark>{first}</mark></h2>
+                    {data?.change_percent != null && (
+                        <p className="m small faint" style={{ marginBottom: 8 }}>
+                            {data.period || period}: <span className={data.change_percent >= 0 ? 'up' : 'down'}>{pct(+data.change_percent)}</span>
+                            {data.period_low != null && <> · range ${fmt(+data.period_low)}–${fmt(+data.period_high)}</>}
+                        </p>
+                    )}
+                    {rest && <Prose text={rest} className="muted" />}
+                </div>
+            )}
+            <div className="row mt16">
+                <Link className="btn sm" to={`/app/research?tool=thesis&symbol=${symbol}`}>Build full thesis</Link>
+                <Link className="link" to={`/app/research?tool=earnings&symbol=${symbol}`}>Earnings breakdown</Link>
+                <span className="faint m xs" style={{ marginLeft: 'auto' }}>General information, not financial advice</span>
+            </div>
+        </div>
+    );
 }
 
-interface StocktwitMessage {
-    id?: string | number;
-    body: string;
-    sentiment?: string;
-    time_ago?: string;
-    likes_count?: number;
-    replies_count?: number;
-    user?: { username?: string; avatar_url?: string; official?: boolean };
+/* ---------------- Analyst ratings (new) ---------------- */
+function Ratings({ symbol }: { symbol: string }) {
+    const [rows, setRows] = useState<any[] | null>(null);
+    useEffect(() => {
+        api.market.analystRatings(symbol).then((r: any) => setRows(r?.analysts || (Array.isArray(r) ? r : []))).catch(() => setRows([]));
+    }, [symbol]);
+    if (!rows || !rows.length) return null;
+    const order = ['STRONG BUY', 'BUY', 'HOLD', 'SELL', 'STRONG SELL'];
+    const counts = order.map((k) => ({ k, n: rows.filter((r) => String(r.rating).toUpperCase() === k).reduce((a, r) => a + (parseInt(r.firm) || 1), 0) })).filter((x) => x.n);
+    const total = counts.reduce((a, b) => a + b.n, 0) || 1;
+    const color = (k: string) => (k.includes('BUY') ? 'var(--go)' : k.includes('SELL') ? 'var(--stop)' : 'var(--ink3)');
+    const targets = rows.map((r) => num(r.price_target)).filter((v): v is number => v != null);
+    return (
+        <>
+            <div className="sh"><h2>Analyst ratings</h2><span className="r faint m xs">{total} analysts · {shortDate(rows[0]?.date)}</span></div>
+            <div className="bars">
+                {counts.map((c) => (
+                    <div className="bar" key={c.k}>
+                        <span className="m small">{c.k.toLowerCase().replace(/^\w/, (x) => x.toUpperCase())}</span>
+                        <span className="tr"><i style={{ width: `${(c.n / total) * 100}%`, background: color(c.k) }} /></span>
+                        <span className="v">{c.n}</span>
+                    </div>
+                ))}
+            </div>
+            {targets.length > 0 && <p className="faint small mt8">Average price target ${fmt(targets.reduce((a, b) => a + b, 0) / targets.length)}</p>}
+        </>
+    );
 }
 
-interface AiInsight {
-    ai_insight?: string;
-    change_percent?: number;
-    period?: string;
+/* ---------------- Insider trades (new) ---------------- */
+function Insiders({ symbol }: { symbol: string }) {
+    const [rows, setRows] = useState<any[] | null>(null);
+    const [all, setAll] = useState(false);
+    useEffect(() => { api.market.insiderTrading(symbol).then((r) => setRows(Array.isArray(r) ? r : [])).catch(() => setRows([])); }, [symbol]);
+    if (!rows || !rows.length) return null;
+    return (
+        <>
+            <div className="sh"><h2>Insider trades</h2><span className="r faint m xs">SEC Form 4</span></div>
+            <div className="scroll">
+                <table>
+                    <thead><tr><th>Date</th><th>Insider</th><th>Type</th><th className="n">Shares</th><th className="n">Price</th><th className="n">Value</th></tr></thead>
+                    <tbody>
+                        {rows.slice(0, all ? 40 : 6).map((r, i) => {
+                            const sell = /sell|sale/i.test(r.transaction_type);
+                            return (
+                                <tr key={i}>
+                                    <td className="m small">{r.date}</td>
+                                    <td>{r.filer_name}{r.title ? <span className="faint small"> · {r.title}</span> : null}</td>
+                                    <td><span className={`m xs ${sell ? 'down' : 'up'}`}>{String(r.transaction_type || '').toUpperCase()}</span></td>
+                                    <td className="n num">{num(r.shares)?.toLocaleString() ?? '—'}</td>
+                                    <td className="n num">{usd(num(r.price))}</td>
+                                    <td className="n num">{compact(r.value, '$')}</td>
+                                </tr>
+                            );
+                        })}
+                    </tbody>
+                </table>
+            </div>
+            {rows.length > 6 && <button className="link mt8" onClick={() => setAll((a) => !a)}>{all ? 'Show fewer' : `Show all ${Math.min(rows.length, 40)}`}</button>}
+        </>
+    );
 }
 
-export default function StockDetailsPage() {
-    const { symbol = '' } = useParams();
-    const navigate = useNavigate();
-    const location = useLocation();
-    const state = (location.state as { isFromWatchlist?: boolean }) || {};
-    const isFromWatchlist = !!state.isFromWatchlist;
-    const { currentUser } = useAuth();
+/* ---------------- News ---------------- */
+function CompanyNews({ symbol }: { symbol: string }) {
+    const [rows, setRows] = useState<any[] | null>(null);
+    const [page, setPage] = useState(1);
+    const [more, setMore] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const load = useCallback(async (p: number) => {
+        setBusy(true);
+        try {
+            const r = await api.news.company(symbol, { page: p, limit: 8 });
+            setRows((prev) => (p === 1 ? r.articles : [...(prev || []), ...r.articles]) as any[]);
+            setMore(!!r.hasMore && (r.articles || []).length > 0);
+            setPage(p);
+        } catch { if (p === 1) setRows([]); }
+        setBusy(false);
+    }, [symbol]);
+    useEffect(() => { setRows(null); load(1); }, [load]);
+    if (rows === null) return <div className="mt16">{[0, 1, 2, 3].map((i) => <div key={i} className="skel" style={{ height: 22, margin: '18px 0' }} />)}</div>;
+    if (!rows.length) return <p className="empty">No recent news for {symbol}. <button className="link" onClick={() => load(1)}>Try again</button></p>;
+    return (
+        <div>
+            {rows.map((a, i) => (
+                <a key={i} className="nrow rise" style={{ animationDelay: `${(i % 8) * 30}ms` }} href={a.link || a.url} target="_blank" rel="noopener noreferrer">
+                    <small>{timeAgo(a.published_at || a.publishedAt)}<br />{a.source}</small>
+                    <span className="t">{a.title}</span>
+                    {a.image_url || a.urlToImage ? <img src={a.image_url || a.urlToImage} alt="" loading="lazy" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }} /> : <span />}
+                </a>
+            ))}
+            {more && <button className="btn sm mt16" onClick={() => load(page + 1)} disabled={busy}>{busy ? <span className="spin" /> : 'Load more news'}</button>}
+        </div>
+    );
+}
 
-    const [stockData, setStockData] = useState<StockData | null>(null);
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-    const [chartData, setChartData] = useState<any[] | null>(null);
-    const [news, setNews] = useState<NewsArticle[]>([]);
-    const [newsLoading, setNewsLoading] = useState(false);
-    const [newsPage, setNewsPage] = useState(1);
-    const [newsHasMore, setNewsHasMore] = useState(true);
-    const [newsLoadingMore, setNewsLoadingMore] = useState(false);
-    const newsContainerRef = useRef<HTMLDivElement | null>(null);
-    const [stocktwits, setStocktwits] = useState<StocktwitMessage[]>([]);
-    const [stocktwitsLoading, setStocktwitsLoading] = useState(false);
-    const [stocktwitsLoadingMore, setStocktwitsLoadingMore] = useState(false);
-    const [stocktwitsCursor, setStocktwitsCursor] = useState<string | null>(null);
-    const [stocktwitsHasMore, setStocktwitsHasMore] = useState(true);
-    const sentimentContainerRef = useRef<HTMLDivElement | null>(null);
-    const [aiInsight, setAiInsight] = useState<AiInsight | null>(null);
-    const [aiInsightLoading, setAiInsightLoading] = useState(false);
-    const [aiInsightUpgradeRequired, setAiInsightUpgradeRequired] = useState(false);
-    const [aiInsightPeriod, setAiInsightPeriod] = useState<'7d' | '1mo' | '6mo' | '1y'>('7d');
-    const [addingToWatchlist, setAddingToWatchlist] = useState(false);
-    const [isInWatchlist, setIsInWatchlist] = useState(false);
-    const isIndex = !!symbol && symbol.startsWith('^');
-
-    const [showFullDesc, setShowFullDesc] = useState(false);
-
-    const cleanCEOName = (name?: string): string => {
-        if (!name || name === '-') return name || '';
-        const cleaned = name.replace(/^(Mr\.?|Ms\.?|Mrs\.?|Miss\.?|Dr\.?|Prof\.?|Professor\.?)\s+/gi, '').trim();
-        const parts = cleaned.split(/\s+/).filter((p) => p.length > 0);
-        if (parts.length > 2) return `${parts[0]} ${parts[parts.length - 1]}`;
-        return cleaned;
-    };
+/* ---------------- Social ---------------- */
+function Social({ symbol }: { symbol: string }) {
+    const [msgs, setMsgs] = useState<any[] | null>(null);
+    const [cursor, setCursor] = useState<string | null>(null);
+    const [more, setMore] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [sent, setSent] = useState<{ bullish: number; bearish: number } | null>(null);
+    const [shown, setShown] = useState(false);
 
     useEffect(() => {
-        if (!symbol || !currentUser) return;
+        let live = true;
+        setMsgs(null);
+        api.stocktwits.messages(symbol, { limit: 20 }).then((d) => {
+            if (!live) return;
+            setMsgs(d.messages || []); setCursor((d.cursor as string) || null); setMore(d.has_more !== false);
+        }).catch(() => live && setMsgs([]));
+        api.stocktwits.sentiment(symbol).then((d) => live && d.sentiment && setSent(d.sentiment)).catch(() => {});
+        return () => { live = false; };
+    }, [symbol]);
+
+    useEffect(() => { const t = setTimeout(() => setShown(true), 60); return () => clearTimeout(t); }, []);
+
+    const computed = useMemo(() => {
+        if (sent) {
+            const t = (sent.bullish || 0) + (sent.bearish || 0) || 1;
+            return { bull: Math.round(((sent.bullish || 0) / t) * 100), n: null as number | null };
+        }
+        const tagged = (msgs || []).filter((m) => m.sentiment === 'Bullish' || m.sentiment === 'Bearish');
+        if (!tagged.length) return null;
+        return { bull: Math.round((tagged.filter((m) => m.sentiment === 'Bullish').length / tagged.length) * 100), n: tagged.length };
+    }, [sent, msgs]);
+
+    const loadMore = async () => {
+        setBusy(true);
+        try {
+            const d = await api.stocktwits.messages(symbol, { limit: 20, max: cursor || undefined });
+            setMsgs((p) => [...(p || []), ...(d.messages || [])]);
+            setCursor((d.cursor as string) || null);
+            setMore(d.has_more !== false && (d.messages || []).length > 0);
+        } catch { /* ignore */ }
+        setBusy(false);
+    };
+
+    return (
+        <div>
+            {computed && (
+                <div className="mt16">
+                    <div className="row" style={{ justifyContent: 'space-between', font: '700 22px var(--d)' }}><span className="up">{computed.bull}% bullish</span><span className="down">{100 - computed.bull}% bearish</span></div>
+                    <div className="sent"><i style={{ width: shown ? `${computed.bull}%` : '50%', background: 'var(--go)' }} /><i style={{ width: shown ? `${100 - computed.bull}%` : '50%', background: 'var(--stop)' }} /></div>
+                    <div className="faint m xs">StockTwits{computed.n ? ` · from ${computed.n} tagged posts below` : ''}</div>
+                </div>
+            )}
+            {msgs === null ? <div className="mt16">{[0, 1, 2].map((i) => <div key={i} className="skel" style={{ height: 40, margin: '18px 0' }} />)}</div>
+                : msgs.length === 0 ? <p className="empty">No recent posts for {symbol}.</p>
+                    : msgs.map((m, i) => (
+                        <a key={m.id || i} className="post" href={`https://stocktwits.com/${m.user?.username || 'symbol'}/message/${m.id}`} target="_blank" rel="noopener noreferrer">
+                            <header>
+                                {m.user?.avatar_url && <img src={String(m.user.avatar_url).replace('http://', 'https://')} alt="" loading="lazy" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }} />}
+                                <b style={{ color: 'var(--ink)' }}>@{m.user?.username || 'anon'}</b>
+                                {m.sentiment === 'Bullish' && <span className="up">BULLISH</span>}
+                                {m.sentiment === 'Bearish' && <span className="down">BEARISH</span>}
+                                <span>{m.time_ago}</span>
+                                {(m.likes_count ?? 0) > 0 && <span>♥ {m.likes_count}</span>}
+                            </header>
+                            {m.body}
+                        </a>
+                    ))}
+            {more && msgs && msgs.length > 0 && <button className="btn sm mt16" onClick={loadMore} disabled={busy}>{busy ? <span className="spin" /> : 'Load more posts'}</button>}
+        </div>
+    );
+}
+
+/* ---------------- Videos (new) ---------------- */
+function Videos({ symbol, name }: { symbol: string; name?: string }) {
+    const [data, setData] = useState<{ videos: any[]; search_url: string } | null>(null);
+    const [err, setErr] = useState(false);
+    useEffect(() => {
+        setData(null); setErr(false);
+        cached(`yt:${symbol}`, 30 * 60_000, () => api.youtube.search(`${symbol} ${name && name !== symbol ? name : ''} stock`.trim(), 6)).then(setData).catch(() => setErr(true));
+    }, [symbol, name]);
+    if (err) return <p className="empty">Videos aren’t available right now.</p>;
+    if (!data) return <div className="vids">{[0, 1, 2].map((i) => <div key={i} className="skel" style={{ aspectRatio: '16/9' }} />)}</div>;
+    if (!data.videos?.length) return <p className="empty">No recent videos. <a className="link" href={data.search_url} target="_blank" rel="noopener noreferrer">Search YouTube</a></p>;
+    return (
+        <>
+            <div className="vids">
+                {data.videos.map((v, i) => (
+                    <a key={v.id} className="vid rise" style={{ animationDelay: `${i * 50}ms` }} href={v.url || `https://www.youtube.com/watch?v=${v.id}`} target="_blank" rel="noopener noreferrer">
+                        <div className="th"><img src={v.thumbnail} alt="" loading="lazy" /></div>
+                        <b>{decodeEntities(v.title)}</b>
+                        <small>{v.channel} · {timeAgo(v.published_at)}</small>
+                    </a>
+                ))}
+            </div>
+            <a className="link mt16" style={{ display: 'inline-block' }} href={data.search_url} target="_blank" rel="noopener noreferrer">More on YouTube</a>
+        </>
+    );
+}
+
+function decodeEntities(s: string): string {
+    const t = document.createElement('textarea');
+    t.innerHTML = s;
+    return t.value;
+}
+
+/* ---------------- Notes ---------------- */
+function Notes({ symbol, inWatchlist, initial }: { symbol: string; inWatchlist: boolean; initial?: string }) {
+    const { currentUser } = useAuth();
+    const { patchLocal } = useWatchlist();
+    const [text, setText] = useState(initial || '');
+    const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+    const timer = useRef<number>();
+    const lastSaved = useRef(initial || '');
+
+    useEffect(() => {
+        if (inWatchlist) { setText(initial || ''); lastSaved.current = initial || ''; return; }
+        if (!currentUser) return;
+        api.stockNotes.get(symbol).then((r) => { setText(r.note || ''); lastSaved.current = r.note || ''; }).catch(() => {});
+    }, [symbol, inWatchlist, initial, currentUser]);
+
+    const save = async (v: string) => {
+        if (v === lastSaved.current) return;
+        setStatus('saving');
+        try {
+            if (inWatchlist) { await api.watchlist.updateNotes(symbol, v); patchLocal(symbol, { notes: v }); }
+            else if (v.trim()) await api.stockNotes.set(symbol, v);
+            else await api.stockNotes.remove(symbol);
+            lastSaved.current = v;
+            setStatus('saved');
+        } catch { setStatus('error'); }
+    };
+
+    if (!currentUser) return <p className="small muted">Sign in to keep notes on {symbol}.</p>;
+    return (
+        <>
+            <textarea className="note" value={text} placeholder={`Why are you watching ${symbol}? What would change your mind?`} aria-label={`Notes on ${symbol}`}
+                onChange={(e) => { const v = e.target.value; setText(v); setStatus('idle'); clearTimeout(timer.current); timer.current = window.setTimeout(() => save(v), 1200); }}
+                onBlur={() => { clearTimeout(timer.current); save(text); }}
+                onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { clearTimeout(timer.current); save(text); } }} />
+            <div className="faint m xs mt8">{status === 'saving' ? 'Saving…' : status === 'saved' ? 'Saved' : status === 'error' ? <span className="down">Couldn’t save. Try again.</span> : 'Saves as you type'}</div>
+        </>
+    );
+}
+
+/* ---------------- Alerts for this symbol ---------------- */
+function SymbolAlerts({ symbol, price }: { symbol: string; price: number | null }) {
+    const { alerts, create, remove } = useAlerts();
+    const mine = alerts.filter((a) => a.symbol === symbol);
+    const [type, setType] = useState<'above' | 'below'>('above');
+    const [val, setVal] = useState('');
+    const [busy, setBusy] = useState(false);
+    useEffect(() => { if (price) setVal(fmt(price * 1.05).replace(/,/g, '')); }, [symbol]); // eslint-disable-line react-hooks/exhaustive-deps
+    return (
+        <>
+            {mine.length === 0 && <p className="small muted">No alerts on {symbol} yet.</p>}
+            {mine.map((a) => (
+                <div key={a.alert_id} className="alertrow">
+                    <span>Price {a.alert_type} <b className="num">${fmt(a.target_price)}</b></span>
+                    {isTriggered(a, price) && <span className="pill ai">HIT</span>}
+                    <button className="rm" style={{ marginLeft: 'auto' }} aria-label="Delete alert" onClick={() => remove(a.alert_id)}><Icon name="x" size={14} /></button>
+                </div>
+            ))}
+            <form style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr) auto', gap: 12, marginTop: 12, alignItems: 'end' }}
+                onSubmit={async (e) => { e.preventDefault(); const v = parseFloat(val); if (!(v > 0)) return; setBusy(true); await create(symbol, v, type); setBusy(false); }}>
+                <label className="f">When price<select className="input" style={{ fontSize: 15 }} value={type} onChange={(e) => setType(e.target.value as 'above' | 'below')}><option value="above">goes above</option><option value="below">goes below</option></select></label>
+                <label className="f">Target ($)<input id="alert-target" className="input num" inputMode="decimal" value={val} onChange={(e) => setVal(e.target.value)} /></label>
+                <button className="btn sm go" disabled={busy}>{busy ? <span className="spin" /> : 'Add'}</button>
+            </form>
+        </>
+    );
+}
+
+/* ---------------- Page ---------------- */
+export default function StockDetailsPage() {
+    const { symbol: rawSym = '' } = useParams();
+    const symbol = decodeURIComponent(rawSym).toUpperCase();
+    const navigate = useNavigate();
+    const { currentUser } = useAuth();
+    const wl = useWatchlist();
+    const prefs = usePrefs();
+    const item = wl.items.find((i) => i.symbol === symbol);
+    const inWatchlist = !!item;
+    const isIndex = symbol.startsWith('^');
+
+    const [stock, setStock] = useState<Stock | null>(null);
+    const [details, setDetails] = useState<any>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [range, setRange] = useState<Range>((RANGES as string[]).includes(prefs.defaultRange) ? (prefs.defaultRange as Range) : '1D');
+    const [mode, setMode] = useState<'line' | 'candle'>('line');
+    const [ind, setInd] = useState<Indicators>({ vol: true });
+    const [bars, setBars] = useState<Bar[]>([]);
+    const [hover, setHover] = useState<Bar | null>(null);
+    const [tab, setTab] = useState<Tab>('ov');
+    const [fullDesc, setFullDesc] = useState(false);
+    const [trending, setTrending] = useState<string[]>([]);
+    const [busyWatch, setBusyWatch] = useState(false);
+
+    useEffect(() => {
+        if (!currentUser || !symbol) return;
         trackStockView(currentUser.uid, symbol);
-        return () => {
-            untrackStockView(currentUser.uid, symbol);
-        };
+        return () => untrackStockView(currentUser.uid, symbol);
     }, [symbol, currentUser]);
 
     useEffect(() => {
-        if (symbol) fetchAiInsight('7d');
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        let live = true;
+        setStock(null); setDetails(null); setError(null); setTab('ov'); setHover(null); setFullDesc(false);
+        api.stocks.company(symbol).then((d) => {
+            if (!live) return;
+            setStock(d);
+            // The company endpoint sometimes returns the ticker as the name; look the real one up.
+            if (!symbol.startsWith('^') && (!d?.name || d.name === symbol)) {
+                api.stocks.searchStocks(symbol).then((r) => {
+                    const hit = (r.results || []).find((x: any) => String(x.symbol).toUpperCase() === symbol);
+                    if (live && hit?.name) setStock((s) => (s ? { ...s, name: hit.name } : s));
+                }).catch(() => {});
+            }
+        }).catch((e) => live && setError(e?.message || 'Could not load this stock'));
+        return () => { live = false; };
     }, [symbol]);
 
+    // watchlist-only fields (entry price, date added)
     useEffect(() => {
-        if (!symbol) return;
+        if (!inWatchlist) { setDetails(null); return; }
+        api.watchlist.details(symbol).then(setDetails).catch(() => {});
+    }, [symbol, inWatchlist]);
 
-        const fetchData = async () => {
-            setLoading(true);
-            setError(null);
-            setStockData(null);
-            setChartData(null);
-            setNews([]);
-            setShowFullDesc(false);
+    useEffect(() => { cached('trending', 10 * 60_000, () => api.stocktwits.trending(12)).then((r) => setTrending(((r.trending || []) as any[]).map((t) => (typeof t === 'string' ? t : t?.symbol)).filter(Boolean))).catch(() => {}); }, []);
 
-            try {
-                const useWatchlistEndpoint = isFromWatchlist;
+    const livePrice = (item && itemPrice(item)) ?? num(stock?.price);
+    const dayChg = num(stock?.priceChange);
+    const prevClose = livePrice != null && dayChg != null && num(stock?.price) != null ? num(stock!.price)! - dayChg : null;
+    const base = range === '1D' ? (prevClose ?? bars[0]?.close ?? null) : bars[0]?.close ?? null;
+    const last = range === '1D' ? livePrice : bars[bars.length - 1]?.close ?? livePrice;
+    const shown = hover ? hover.close : last;
+    const chg = shown != null && base ? shown - base : null;
+    const chgPct = chg != null && base ? (chg / base) * 100 : null;
 
-                const detailPromise = (async () => {
-                    const data = useWatchlistEndpoint
-                        ? await api.watchlist.details(symbol)
-                        : await api.stocks.company(symbol);
-                    if (useWatchlistEndpoint) {
-                        return {
-                            ...data,
-                            isInWatchlist: true,
-                            dateAdded: data.date_added || data.dateAdded,
-                            originalPrice: data.original_price || data.originalPrice,
-                            priceChange: data.price_change ?? data.priceChange,
-                            percentageChange: data.percentage_change ?? data.percentageChange,
-                            category: data.category,
-                            notes: data.notes,
-                        };
-                    }
-                    return { ...data, isInWatchlist: false };
-                })();
-
-                const chartPromise = (async () => {
-                    try {
-                        return await api.stocks.chart(symbol, '1D');
-                    } catch {
-                        return null;
-                    }
-                })();
-
-                const [details, chartDataResp] = await Promise.all([detailPromise, chartPromise]);
-                setStockData(details);
-
-                if (!useWatchlistEndpoint) {
-                    try {
-                        const items = await api.watchlist.list();
-                        const inWatchlist = Array.isArray(items) && items.some((item: any) => item.symbol === symbol);
-                        setIsInWatchlist(inWatchlist);
-                    } catch {
-                        setIsInWatchlist(false);
-                    }
-                } else {
-                    setIsInWatchlist(details.isInWatchlist || false);
-                }
-
-                if (chartDataResp) setChartData(chartDataResp);
-
-                // News
-                setNewsLoading(true);
-                setNewsPage(1);
-                setNewsHasMore(true);
-                setNews([]);
-                (async () => {
-                    try {
-                        const newsRespData = await api.news.company(symbol, { page: 1, limit: 5 });
-                        setNews((newsRespData.articles as NewsArticle[]) || []);
-                        setNewsHasMore(newsRespData.hasMore);
-                    } catch { /* ignore */ } finally {
-                        setNewsLoading(false);
-                    }
-                })();
-
-                if (!symbol.startsWith('^')) {
-                    setStocktwitsLoading(true);
-                    setStocktwits([]);
-                    setStocktwitsCursor(null);
-                    setStocktwitsHasMore(true);
-                    (async () => {
-                        try {
-                            const data = await api.stocktwits.messages(symbol, { limit: 15 });
-                            setStocktwits(data.messages || []);
-                            setStocktwitsCursor((data.cursor as string) || null);
-                            setStocktwitsHasMore(data.has_more !== false);
-                        } catch { /* ignore */ } finally {
-                            setStocktwitsLoading(false);
-                        }
-                    })();
-                }
-            } catch (err: any) {
-                console.error('[StockDetailsPage] Error:', err);
-                setError(err.message || 'Failed to load stock details');
-            } finally {
-                setLoading(false);
-            }
-        };
-
-        fetchData();
-    }, [symbol, isFromWatchlist]);
-
-    const formatMarketCap = (value?: number | string): string => {
-        if (!value || value === '-') return '-';
-        if (typeof value === 'number') {
-            if (value >= 1e12) return `$${(value / 1e12).toFixed(2)}T`;
-            if (value >= 1e9) return `$${(value / 1e9).toFixed(2)}B`;
-            if (value >= 1e6) return `$${(value / 1e6).toFixed(2)}M`;
-            return `$${value.toFixed(2)}`;
-        }
-        return String(value);
+    const toggleWatch = async () => {
+        setBusyWatch(true);
+        if (inWatchlist) await wl.remove(symbol); else await wl.add(symbol);
+        setBusyWatch(false);
     };
 
-    const formatDate = (dateString?: string): string => {
-        if (!dateString) return '-';
-        const date = new Date(dateString);
-        return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    const setCategory = async (c: string) => {
+        if (!c.trim()) return;
+        try { await api.watchlist.update(symbol, { category: c.trim() }); wl.patchLocal(symbol, { category: c.trim() }); notify(`Moved to ${c.trim()}`, 'success'); }
+        catch (e: any) { notify(e?.message || 'Could not change category', 'error'); }
     };
-
-    const formatTimeAgo = (dateString?: string): string => {
-        if (!dateString) return '';
-        const date = new Date(dateString);
-        const now = new Date();
-        const diffMs = now.getTime() - date.getTime();
-        const diffMins = Math.floor(diffMs / 60000);
-        const diffHours = Math.floor(diffMs / 3600000);
-        const diffDays = Math.floor(diffMs / 86400000);
-        if (diffMins < 1) return 'just now';
-        if (diffMins < 60) return `${diffMins}m ago`;
-        if (diffHours < 24) return `${diffHours}h ago`;
-        if (diffDays < 7) return `${diffDays}d ago`;
-        return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    };
-
-    const fetchNews = async () => {
-        if (newsLoading || !symbol) return;
-        setNewsLoading(true);
-        setNewsPage(1);
-        setNewsHasMore(true);
-        setNews([]);
-        try {
-            const newsRespData = await api.news.company(symbol, { page: 1, limit: 5 });
-            setNews((newsRespData.articles as NewsArticle[]) || []);
-            setNewsHasMore(newsRespData.hasMore);
-        } catch { /* ignore */ } finally {
-            setNewsLoading(false);
-        }
-    };
-
-    const fetchAiInsight = async (period: '7d' | '1mo' | '6mo' | '1y') => {
-        if (aiInsightLoading || !symbol) return;
-        setAiInsightLoading(true);
-        setAiInsight(null);
-        setAiInsightUpgradeRequired(false);
-        try {
-            const insightData = await api.chat.stockInsight(symbol, period);
-            setAiInsight(insightData);
-        } catch (e: any) {
-            if (e?.status === 403) setAiInsightUpgradeRequired(true);
-        } finally {
-            setAiInsightLoading(false);
-        }
-    };
-
-    const loadMoreNews = async () => {
-        if (newsLoadingMore || !newsHasMore || !symbol) return;
-        setNewsLoadingMore(true);
-        const nextPage = newsPage + 1;
-        try {
-            const newsRespData = await api.news.company(symbol, { page: nextPage, limit: 5 });
-            const newArticles = (newsRespData.articles as NewsArticle[]) || [];
-            if (newArticles.length > 0) {
-                setNews((prev) => [...prev, ...newArticles]);
-                setNewsPage(nextPage);
-            }
-            setNewsHasMore(newsRespData.hasMore && newArticles.length > 0);
-        } catch { /* ignore */ } finally {
-            setNewsLoadingMore(false);
-        }
-    };
-
-    const loadMoreStocktwits = async () => {
-        if (stocktwitsLoadingMore || !stocktwitsHasMore || !symbol) return;
-        setStocktwitsLoadingMore(true);
-        try {
-            const data = await api.stocktwits.messages(symbol, { limit: 15, max: stocktwitsCursor || undefined });
-            const newMessages = data.messages || [];
-            if (newMessages.length > 0) {
-                setStocktwits((prev) => [...prev, ...newMessages]);
-                setStocktwitsCursor((data.cursor as string) || null);
-            }
-            setStocktwitsHasMore(data.has_more !== false && newMessages.length > 0);
-        } catch { /* ignore */ } finally {
-            setStocktwitsLoadingMore(false);
-        }
-    };
-
-    const handleSentimentScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-        const container = e.currentTarget;
-        const scrollBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
-        if (scrollBottom < 100 && stocktwitsHasMore && !stocktwitsLoadingMore) {
-            loadMoreStocktwits();
-        }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [stocktwitsHasMore, stocktwitsLoadingMore, symbol, stocktwitsCursor]);
-
-    const handleBack = () => {
-        if (window.history.length > 1) window.history.back();
-        else navigate('/app/overview');
-    };
-
-    const handleAddToWatchlist = async () => {
-        if (isInWatchlist || addingToWatchlist) return;
-        setAddingToWatchlist(true);
-        try {
-            await api.watchlist.add({ symbol });
-            setIsInWatchlist(true);
-            notify(`${symbol} added to watchlist`, 'success');
-            events.emit(EVT.WATCHLIST_CHANGED);
-            events.emit(EVT.WATCHLIST_REFRESH);
-        } catch (err: any) {
-            notify(err?.message || `Failed to add ${symbol}`, 'error');
-        } finally {
-            setAddingToWatchlist(false);
-        }
-    };
-
-    if (loading) {
-        return (
-            <div className="stock-page-container">
-                <div className="stock-page-loading">
-                    <div className="spinner-large"></div>
-                    <p>Loading {symbol}...</p>
-                </div>
-            </div>
-        );
-    }
 
     if (error) {
         return (
-            <div className="stock-page-container">
-                <div className="stock-page-header">
-                    <button className="back-button" onClick={handleBack}>
-                        <i className="fas fa-arrow-left"></i>
-                        <span>Back</span>
-                    </button>
-                </div>
-                <div className="stock-page-error">
-                    <i className="fas fa-exclamation-triangle"></i>
-                    <h2>Error Loading Stock</h2>
-                    <p>{error}</p>
-                    <button className="retry-button" onClick={() => window.location.reload()}>
-                        <i className="fas fa-redo"></i> Try Again
-                    </button>
-                </div>
-            </div>
+            <div className="view"><div className="wrap">
+                <div className="crumb"><button onClick={() => navigate(-1)}>Back</button></div>
+                <div className="page-head"><h1>{symbol}</h1></div>
+                <p className="empty"><b>We couldn’t load {symbol}</b>{error}. <button className="link" onClick={() => window.location.reload()}>Try again</button></p>
+            </div></div>
         );
     }
 
-    if (!stockData) return null;
+    const name = stock?.name || item?.company_name || symbol;
+    const entry = num(details?.original_price ?? item?.original_price);
+    const sinceAdded = entry && livePrice ? ((livePrice - entry) / entry) * 100 : null;
+    const lo = num(stock?.low52Week), hi = num(stock?.high52Week);
+    const desc = stock?.description && stock.description !== '-' ? stock.description : isIndex ? 'A market index tracking major US equities.' : '';
+    const div = stock?.dividendYield;
+    const divText = div == null || div === '-' ? '—' : typeof div === 'number' ? `${(div < 1 ? div * 100 : div).toFixed(2)}%` : String(div);
 
-    const priceChangePercent = stockData.percentageChange || stockData.priceChangePercent || 0;
-    const isPositive = priceChangePercent >= 0;
+    const tabs: { value: Tab; label: string }[] = [
+        { value: 'ov', label: 'Overview' }, { value: 'news', label: 'News' },
+        ...(!isIndex ? [{ value: 'social' as Tab, label: 'Social' }, { value: 'videos' as Tab, label: 'Videos' }, { value: 'network' as Tab, label: 'Network' }] : [{ value: 'videos' as Tab, label: 'Videos' }]),
+    ];
 
     return (
-        <div className="stock-page-container">
-            <nav className="stock-page-nav">
-                <button className="back-button" onClick={handleBack}>
-                    <i className="fas fa-arrow-left"></i>
-                    <span>Back to Dashboard</span>
-                </button>
-
-                <div className="nav-stock-info">
-                    <span className="nav-name">{stockData.name || symbol}</span>
-                    <span className="nav-price">${stockData.price?.toFixed(2) || '-'}</span>
-                    <span className={`nav-change ${isPositive ? 'positive' : 'negative'}`}>
-                        <i className={`fas fa-caret-${isPositive ? 'up' : 'down'}`}></i>
-                        {isPositive ? '+' : ''}{priceChangePercent?.toFixed(2)}%
-                    </span>
+        <div className="view">
+            <div className="wrap">
+                <div className="crumb">
+                    <Link to={inWatchlist ? '/app/watchlist' : '/app/overview'}>{inWatchlist ? 'Watchlist' : 'Home'}</Link><span>/</span><span>{symbol}</span>
+                    {stock?.sector && stock.sector !== '-' && <><span>·</span><span>{stock.sector}{stock.industry && stock.industry !== '-' ? ` · ${stock.industry}` : ''}</span></>}
                 </div>
-
-                <div className="nav-actions">
-                    {!isIndex && (
-                        <button
-                            className="network-nav-btn"
-                            onClick={() => navigate(`/stock/${symbol}/network`, { state: { isFromWatchlist } })}
-                        >
-                            <i className="fas fa-diagram-project"></i>
-                            <span>Company Network</span>
-                        </button>
-                    )}
-                    <button
-                        className={`watchlist-btn ${isInWatchlist ? 'in-watchlist' : ''}`}
-                        onClick={handleAddToWatchlist}
-                        disabled={isInWatchlist || addingToWatchlist}
-                    >
-                        {addingToWatchlist ? (
-                            <><i className="fas fa-spinner fa-spin"></i><span>Adding...</span></>
-                        ) : isInWatchlist ? (
-                            <><i className="fas fa-check"></i><span>Already in Watchlist</span></>
-                        ) : (
-                            <><i className="fas fa-plus"></i><span>Add to Watchlist</span></>
-                        )}
-                    </button>
-                </div>
-            </nav>
-
-            <main className={`stock-page-main ${isIndex ? 'index-view' : ''}`}>
-                <div className={`stock-page-primary ${isIndex ? 'full-width' : ''}`}>
-                    <section className="ai-insight-card">
-                        <div className="card-header">
-                            <i className="fas fa-chart-line"></i>
-                            <h3>Market Analysis</h3>
-                            {aiInsightLoading && <i className="fas fa-spinner fa-spin loading-indicator"></i>}
+                <div className="shead">
+                    <div>
+                        <h1>{stock ? name : <span className="skel" style={{ display: 'inline-block', width: 280, height: 40 }} />}</h1>
+                        <div className="row" style={{ alignItems: 'baseline', gap: 18, marginTop: 10 }}>
+                            <span className="pricebig num">{shown != null ? <Ticker value={isIndex ? fmt(shown) : usd(shown)} /> : '—'}</span>
+                            <span className="chg" style={{ fontSize: 16 }}>
+                                {chg != null && <span className={chg >= 0 ? 'up' : 'down'}>{arrow(chg)} {isIndex ? fmt(Math.abs(chg)) : usd(Math.abs(chg))} ({pct(chgPct)})</span>}
+                                {' '}<span className="faint">{hover ? hoverLabel(hover, range) : RANGE_LABEL[range]}</span>
+                            </span>
                         </div>
-                        <div className="card-content">
-                            <div className="insight-controls">
-                                {([
-                                    { value: '7d', label: '7 Days' },
-                                    { value: '1mo', label: '1 Month' },
-                                    { value: '6mo', label: '6 Months' },
-                                    { value: '1y', label: '1 Year' },
-                                ] as const).map(({ value, label }) => (
-                                    <button
-                                        key={value}
-                                        className={`insight-period-btn ${aiInsightPeriod === value ? 'active' : ''}`}
-                                        onClick={() => { setAiInsightPeriod(value); fetchAiInsight(value); }}
-                                        disabled={aiInsightLoading}
-                                    >{label}</button>
+                    </div>
+                    {!isIndex && (
+                        <div className="acts">
+                            <button className={`btn ${inWatchlist ? '' : 'go'}`} onClick={toggleWatch} disabled={busyWatch || !currentUser} title={currentUser ? '' : 'Sign in to keep a watchlist'}>
+                                {busyWatch ? <span className="spin" /> : inWatchlist ? <><Icon name="check" size={16} /> In watchlist</> : <><Icon name="plus" size={16} /> Add to watchlist</>}
+                            </button>
+                            <button className="btn" onClick={() => { document.getElementById('alerts')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => document.getElementById('alert-target')?.focus(), 400); }}>Set alert</button>
+                            <Link className="btn" to={`/app/paper?symbol=${symbol}`}>Paper trade</Link>
+                            <Link className="btn go" to={`/app/assistant?q=${encodeURIComponent(`What should I know about ${symbol} right now?`)}`}>Ask Sage</Link>
+                        </div>
+                    )}
+                </div>
+
+                <div className={isIndex ? '' : 'sgrid'}>
+                    <div>
+                        <PriceChart symbol={symbol} range={range} mode={mode} ind={ind} height={340} base={base}
+                            onBars={(b) => { setBars(b); setHover(null); }} onHover={(b) => setHover(b)} />
+                        <div className="ctrls">
+                            <Ranges options={RANGES} value={range} onChange={(r) => setRange(r)} />
+                            <div className="toggles">
+                                <Seg label="Chart type" value={mode} onChange={setMode} options={[{ value: 'line', label: 'Line' }, { value: 'candle', label: 'Candles' }]} />
+                                <span className="faint">|</span>
+                                {(['sma20', 'sma50', 'sma200', 'vol'] as const).map((k) => (
+                                    <button key={k} className={`tag ${ind[k] ? 'on' : ''}`} aria-pressed={!!ind[k]} onClick={() => setInd((x) => ({ ...x, [k]: !x[k] }))}>
+                                        {k === 'vol' ? 'Volume' : `SMA ${k.slice(3)}`}
+                                    </button>
                                 ))}
                             </div>
-                            {aiInsightLoading ? (
-                                <p className="loading-text">Loading analysis...</p>
-                            ) : aiInsightUpgradeRequired ? (
-                                <div className="insight-upgrade-gate">
-                                    <p className="no-data-text">
-                                        <i className="fas fa-lock" style={{ marginRight: '6px', color: '#FFB800' }}></i>
-                                        AI Market Insights are available on Pro and Elite plans.
-                                    </p>
-                                    <button
-                                        className="insight-upgrade-btn"
-                                        onClick={() => events.emit(EVT.UPGRADE_SHOW, { reason: 'Unlock AI Market Insights with Pro or Elite.' })}
-                                    >Upgrade to Pro</button>
-                                </div>
-                            ) : aiInsight?.ai_insight ? (
-                                <div>
-                                    {aiInsight.change_percent !== undefined && (
-                                        <div className={`insight-badge ${aiInsight.change_percent >= 0 ? 'positive' : 'negative'}`}>
-                                            <i className={`fas fa-arrow-${aiInsight.change_percent >= 0 ? 'up' : 'down'}`}></i>
-                                            <span>{aiInsight.change_percent >= 0 ? '+' : ''}{aiInsight.change_percent}% ({aiInsight.period})</span>
-                                        </div>
-                                    )}
-                                    <p className="insight-text">{aiInsight.ai_insight}</p>
-                                </div>
-                            ) : (
-                                <p className="no-data-text">Select a time period above to load the analysis.</p>
-                            )}
                         </div>
-                    </section>
 
-                    <section className="chart-section">
-                        <div className="section-header">
-                            <h3><i className="fas fa-chart-area"></i> Price Chart</h3>
-                        </div>
-                        <div className="chart-container">
-                            {chartData ? (
-                                <StockChart symbol={symbol} data={chartData} isModal={false} />
-                            ) : (
-                                <div className="loading-state">
-                                    <i className="fas fa-spinner fa-spin"></i>
-                                    <p>Loading chart...</p>
-                                </div>
-                            )}
-                        </div>
-                    </section>
+                        <div className="tabsline mt32"><Seg big label="Sections" value={tab} onChange={setTab} options={tabs} /></div>
 
-                    <section className="news-section">
-                        <div className="section-header">
-                            <h3><i className="fas fa-newspaper"></i> Latest News</h3>
-                            {news.length > 0 && <span className="count-badge">{news.length}</span>}
-                            <button className="fetch-news-btn" onClick={fetchNews} disabled={newsLoading}>
-                                <i className={newsLoading ? 'fas fa-spinner fa-spin' : 'fas fa-sync-alt'}></i>
-                                {newsLoading ? 'Fetching...' : 'Fetch News'}
-                            </button>
-                        </div>
-                        <div className="news-content">
-                            {newsLoading ? (
-                                <div className="loading-state">
-                                    <i className="fas fa-spinner fa-spin"></i>
-                                    <span>Loading news...</span>
+                        {tab === 'ov' && (
+                            <div className="rise">
+                                {!isIndex && <Insight symbol={symbol} />}
+                                {!isIndex && <Ratings symbol={symbol} />}
+                                <div className="sh"><h2>Key statistics</h2></div>
+                                <div className="ledger">
+                                    {!isIndex && <div><span>Market cap</span><i /><b>{compact(stock?.marketCap, '$')}</b></div>}
+                                    {!isIndex && <div><span>P/E ratio</span><i /><b>{num(stock?.peRatio) != null ? fmt(num(stock?.peRatio)) : dash(stock?.peRatio)}</b></div>}
+                                    {!isIndex && <div><span>Dividend yield</span><i /><b>{divText}</b></div>}
+                                    <div><span>Volume</span><i /><b>{compact(stock?.volume)}</b></div>
+                                    <div><span>52-week high</span><i /><b>{hi != null ? fmt(hi) : '—'}</b></div>
+                                    <div><span>52-week low</span><i /><b>{lo != null ? fmt(lo) : '—'}</b></div>
                                 </div>
-                            ) : news.length > 0 ? (
-                                <div className="news-list" ref={newsContainerRef}>
-                                    {news.map((article, index) => (
-                                        <a
-                                            key={`${article.link}-${index}`}
-                                            href={article.link || article.url}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="news-item-redesign"
-                                        >
-                                            <div className="news-item-content">
-                                                <h4 className="news-item-title">{article.title}</h4>
-                                                <div className="news-item-meta">
-                                                    <span className="news-source">{article.source}</span>
-                                                    <span className="news-meta-separator">•</span>
-                                                    <span className="news-time">{formatTimeAgo(article.published_at || article.publishedAt)}</span>
-                                                </div>
-                                            </div>
-                                            {(article.image_url || article.urlToImage) && (
-                                                <div className="news-item-thumbnail">
-                                                    <img
-                                                        src={article.image_url || article.urlToImage}
-                                                        alt=""
-                                                        onError={(e) => { const el = e.target as HTMLElement; if (el.parentElement) el.parentElement.style.display = 'none'; }}
-                                                    />
-                                                </div>
-                                            )}
-                                        </a>
-                                    ))}
-                                    {newsHasMore && (
-                                        <button className="load-more-btn" onClick={loadMoreNews} disabled={newsLoadingMore}>
-                                            {newsLoadingMore ? (
-                                                <><i className="fas fa-spinner fa-spin"></i> Loading...</>
-                                            ) : (
-                                                <><i className="fas fa-plus"></i> Load More News</>
-                                            )}
-                                        </button>
-                                    )}
-                                </div>
-                            ) : (
-                                <div className="empty-state">
-                                    <i className="fas fa-newspaper"></i>
-                                    <p>No recent news for {symbol}</p>
-                                    <button className="fetch-news-btn" onClick={fetchNews}>
-                                        <i className="fas fa-sync-alt"></i> Fetch News
-                                    </button>
-                                </div>
-                            )}
-                        </div>
-                    </section>
-
-                    <section className="stats-section">
-                        <div className="section-header">
-                            <h3><i className="fas fa-chart-bar"></i> Key Statistics</h3>
-                        </div>
-                        <div className="stats-grid">
-                            <div className="stat-item"><span className="stat-label">Market Cap</span><span className="stat-value">{formatMarketCap(stockData.marketCap)}</span></div>
-                            <div className="stat-item"><span className="stat-label">P/E Ratio</span><span className="stat-value">{stockData.peRatio || '-'}</span></div>
-                            <div className="stat-item">
-                                <span className="stat-label">Dividend Yield</span>
-                                <span className="stat-value">
-                                    {stockData.dividendYield && stockData.dividendYield !== '-'
-                                        ? (typeof stockData.dividendYield === 'number' ? (stockData.dividendYield * 100).toFixed(2) + '%' : stockData.dividendYield)
-                                        : '-'}
-                                </span>
-                            </div>
-                            <div className="stat-item"><span className="stat-label">52 Week High</span><span className="stat-value">{stockData.high52Week ? `$${stockData.high52Week.toFixed(2)}` : '-'}</span></div>
-                            <div className="stat-item"><span className="stat-label">52 Week Low</span><span className="stat-value">{stockData.low52Week ? `$${stockData.low52Week.toFixed(2)}` : '-'}</span></div>
-                            <div className="stat-item"><span className="stat-label">Volume</span><span className="stat-value">{stockData.volume ? stockData.volume.toLocaleString() : '-'}</span></div>
-                        </div>
-                    </section>
-
-                    <section className="about-section">
-                        <div className="section-header">
-                            <h3><i className={isIndex ? 'fas fa-chart-line' : 'fas fa-building'}></i> About {stockData.name || symbol}</h3>
-                        </div>
-                        <div className="about-content">
-                            {(() => {
-                                const fullDesc = stockData.description || (isIndex ? 'Market index tracking major equities.' : 'No description available.');
-                                const LIMIT = 220;
-                                const isTruncatable = fullDesc.length > LIMIT;
-                                const cutAt = fullDesc.lastIndexOf(' ', LIMIT);
-                                const displayed = (!showFullDesc && isTruncatable)
-                                    ? fullDesc.slice(0, cutAt > 0 ? cutAt : LIMIT) + '…'
-                                    : fullDesc;
-                                return (
-                                    <>
-                                        <p className="description">{displayed}</p>
-                                        {isTruncatable && (
-                                            <button className="description-read-more" onClick={() => setShowFullDesc((p) => !p)}>
-                                                {showFullDesc ? 'Show less' : 'Read more'}
-                                            </button>
-                                        )}
-                                    </>
-                                );
-                            })()}
-                            {!isIndex && (
-                                <div className="company-details">
-                                    <div className="detail-item">
-                                        <span className="detail-label">CEO</span>
-                                        <span className="detail-value">{cleanCEOName(stockData.ceo) || '-'}</span>
-                                    </div>
-                                    <div className="detail-item">
-                                        <span className="detail-label">Headquarters</span>
-                                        <span className="detail-value">{stockData.headquarters || '-'}</span>
-                                    </div>
-                                    <div className="detail-item">
-                                        <span className="detail-label">Website</span>
-                                        <span className="detail-value">
-                                            {stockData.website && stockData.website !== '-' ? (
-                                                <a href={stockData.website} target="_blank" rel="noopener noreferrer">
-                                                    {stockData.website.replace(/^https?:\/\//, '')}
-                                                    <i className="fas fa-external-link-alt"></i>
-                                                </a>
-                                            ) : '-'}
-                                        </span>
-                                    </div>
-                                    <div className="detail-item"><span className="detail-label">Sector</span><span className="detail-value">{stockData.sector || '-'}</span></div>
-                                    <div className="detail-item"><span className="detail-label">Industry</span><span className="detail-value">{stockData.industry || '-'}</span></div>
-                                </div>
-                            )}
-                        </div>
-                    </section>
-
-                    {stockData.isInWatchlist && (
-                        <section className="watchlist-section">
-                            <div className="section-header">
-                                <h3><i className="fas fa-star"></i> Watchlist Tracking</h3>
-                            </div>
-                            <div className="watchlist-info-grid">
-                                <div className="watchlist-stat"><span className="stat-label">Added</span><span className="stat-value">{formatDate(stockData.dateAdded)}</span></div>
-                                <div className="watchlist-stat"><span className="stat-label">Entry Price</span><span className="stat-value">${stockData.originalPrice?.toFixed(2) || '-'}</span></div>
-                                <div className="watchlist-stat">
-                                    <span className="stat-label">Change Since Added</span>
-                                    <span className={`stat-value ${(stockData.priceChange ?? 0) >= 0 ? 'positive' : 'negative'}`}>
-                                        <i className={`fas fa-arrow-${(stockData.priceChange ?? 0) >= 0 ? 'up' : 'down'}`}></i>
-                                        {(stockData.priceChange ?? 0) >= 0 ? '+' : ''}${stockData.priceChange?.toFixed(2)} ({stockData.percentageChange?.toFixed(2)}%)
-                                    </span>
-                                </div>
-                                {stockData.category && (
-                                    <div className="watchlist-stat">
-                                        <span className="stat-label">Category</span>
-                                        <span className="stat-value tag">{stockData.category}</span>
+                                {lo != null && hi != null && livePrice != null && hi > lo && (
+                                    <div className="mt16 m xs faint">
+                                        <div className="row" style={{ justifyContent: 'space-between' }}><span>52W LOW {fmt(lo)}</span><span>NOW {fmt(livePrice)}</span><span>HIGH {fmt(hi)}</span></div>
+                                        <div className="rangebar"><i style={{ left: `${Math.max(0, Math.min(100, ((livePrice - lo) / (hi - lo)) * 100))}%` }} /></div>
                                     </div>
                                 )}
+                                <div className="sh mt16"><h2>About {isIndex ? 'this index' : name}</h2></div>
+                                {desc && (
+                                    <p className="desc">
+                                        {fullDesc || desc.length < 300 ? desc : `${desc.slice(0, desc.lastIndexOf(' ', 280))}…`}
+                                        {desc.length >= 300 && <> <button className="link" onClick={() => setFullDesc((f) => !f)}>{fullDesc ? 'Show less' : 'Read more'}</button></>}
+                                    </p>
+                                )}
+                                {!isIndex && (
+                                    <div className="ledger">
+                                        <div><span>CEO</span><i /><b>{cleanCEO(stock?.ceo)}</b></div>
+                                        <div><span>Headquarters</span><i /><b>{dash(stock?.headquarters)}</b></div>
+                                        <div><span>Sector</span><i /><b>{dash(stock?.sector)}</b></div>
+                                        <div><span>Industry</span><i /><b>{dash(stock?.industry)}</b></div>
+                                        <div><span>Website</span><i /><b>{stock?.website && stock.website !== '-' ? <a href={stock.website} target="_blank" rel="noopener noreferrer">{stock.website.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '')}</a> : '—'}</b></div>
+                                        <div><span>Company map</span><i /><b><button className="link" onClick={() => setTab('network')}>See network</button></b></div>
+                                    </div>
+                                )}
+                                {!isIndex && <Insiders symbol={symbol} />}
                             </div>
-                            <WatchlistNotesSection symbol={symbol} initialNotes={stockData.notes || ''} />
-                        </section>
+                        )}
+                        {tab === 'news' && <CompanyNews symbol={symbol} />}
+                        {tab === 'social' && <Social symbol={symbol} />}
+                        {tab === 'videos' && <Videos symbol={symbol} name={stock?.name} />}
+                        {tab === 'network' && (
+                            <div className="rise">
+                                <NetworkGraph symbol={symbol} compact />
+                                <Link className="link mt16" style={{ display: 'inline-block' }} to={`/stock/${symbol}/network`}>Open the full network page</Link>
+                            </div>
+                        )}
+                    </div>
+
+                    {!isIndex && (
+                        <aside className="side">
+                            {inWatchlist && (
+                                <div className="sblock" style={{ paddingTop: 0 }}>
+                                    <h3>Your position<small>{item?.category || 'General'}</small></h3>
+                                    <div className="ledger one">
+                                        <div><span>Added at</span><i /><b>{usd(entry)}</b></div>
+                                        <div><span>Since added</span><i /><b className={(sinceAdded ?? 0) >= 0 ? 'up' : 'down'}>{pct(sinceAdded)}</b></div>
+                                        <div><span>Added on</span><i /><b>{shortDate(details?.date_added || item?.date_added)}</b></div>
+                                        <div><span>Category</span><i /><b>
+                                            <input className="input" style={{ height: 26, fontSize: 13, width: 130, textAlign: 'right' }} list="stock-cats" defaultValue={item?.category || 'General'} key={item?.category}
+                                                onBlur={(e) => { if (e.target.value !== (item?.category || 'General')) setCategory(e.target.value); }}
+                                                onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} aria-label="Category" />
+                                            <datalist id="stock-cats">{wl.categories.map((c) => <option key={c} value={c} />)}</datalist>
+                                        </b></div>
+                                    </div>
+                                </div>
+                            )}
+                            <div className="sblock" id="alerts">
+                                <h3>Price alerts</h3>
+                                {currentUser ? <SymbolAlerts symbol={symbol} price={livePrice} /> : <p className="small muted">Sign in to set price alerts.</p>}
+                            </div>
+                            <div className="sblock">
+                                <h3>Notes</h3>
+                                <Notes symbol={symbol} inWatchlist={inWatchlist} initial={item?.notes ?? details?.notes} />
+                            </div>
+                            {trending.length > 0 && (
+                                <div className="sblock" style={{ border: 0 }}>
+                                    <h3>Trending on StockTwits</h3>
+                                    <div className="row" style={{ gap: 6 }}>{trending.map((t) => <Link key={t} className="tag" to={`/stock/${t}`}>{t}</Link>)}</div>
+                                </div>
+                            )}
+                        </aside>
                     )}
                 </div>
-
-                {!isIndex && (
-                    <div className="stock-page-secondary">
-                        <section className="sentiment-section">
-                            <div className="section-header">
-                                <h3><i className="fas fa-comments"></i> Social Sentiment</h3>
-                                <span className="source-badge">Stocktwits</span>
-                            </div>
-                            <div
-                                className="sentiment-content"
-                                ref={sentimentContainerRef}
-                                onScroll={handleSentimentScroll}
-                                style={{ maxHeight: '600px', overflowY: 'auto' }}
-                            >
-                                {stocktwitsLoading ? (
-                                    <div className="loading-state">
-                                        <i className="fas fa-spinner fa-spin"></i>
-                                        <span>Loading sentiment...</span>
-                                    </div>
-                                ) : stocktwits.length > 0 ? (
-                                    <div className="stocktwits-list">
-                                        {stocktwits.map((message, index) => (
-                                            <a
-                                                key={message.id || index}
-                                                href={`https://stocktwits.com/${message.user?.username || 'symbol'}/message/${message.id}`}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className={`tweet-item clickable ${message.sentiment?.toLowerCase() || 'neutral'}`}
-                                                style={{ textDecoration: 'none', color: 'inherit', display: 'block', cursor: 'pointer' }}
-                                            >
-                                                <div className="tweet-header">
-                                                    {message.user?.avatar_url ? (
-                                                        <img
-                                                            src={message.user.avatar_url.replace('http://', 'https://')}
-                                                            alt=""
-                                                            className="avatar"
-                                                            onError={(e) => { (e.target as HTMLElement).style.display = 'none'; }}
-                                                        />
-                                                    ) : (
-                                                        <div className="avatar-placeholder">
-                                                            <i className="fas fa-user"></i>
-                                                        </div>
-                                                    )}
-                                                    <span className="username">
-                                                        @{message.user?.username || 'Anonymous'}
-                                                        {message.user?.official && <i className="fas fa-check-circle verified"></i>}
-                                                    </span>
-                                                    <span className="time">{message.time_ago}</span>
-                                                    {message.sentiment && message.sentiment !== 'Neutral' && (
-                                                        <span className={`sentiment-badge ${message.sentiment.toLowerCase()}`}>
-                                                            {message.sentiment === 'Bullish' ? 'Bullish' : 'Bearish'}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                                <p className="tweet-body">{message.body}</p>
-                                                <div className="tweet-footer">
-                                                    {((message.likes_count ?? 0) > 0 || (message.replies_count ?? 0) > 0) && (
-                                                        <div className="tweet-stats">
-                                                            {(message.likes_count ?? 0) > 0 && (
-                                                                <span><i className="fas fa-heart"></i> {message.likes_count}</span>
-                                                            )}
-                                                            {(message.replies_count ?? 0) > 0 && (
-                                                                <span><i className="fas fa-reply"></i> {message.replies_count}</span>
-                                                            )}
-                                                        </div>
-                                                    )}
-                                                    <span className="external-link"><i className="fas fa-external-link-alt"></i></span>
-                                                </div>
-                                            </a>
-                                        ))}
-                                        {stocktwitsHasMore && (
-                                            <button
-                                                className="load-more-btn"
-                                                onClick={loadMoreStocktwits}
-                                                disabled={stocktwitsLoadingMore}
-                                                style={{ width: '100%', padding: '12px', marginTop: '12px', background: 'rgba(34, 197, 94, 0.1)', border: '1px solid rgba(34, 197, 94, 0.3)', borderRadius: '8px', color: '#22c55e', cursor: stocktwitsLoadingMore ? 'not-allowed' : 'pointer', fontSize: '14px', fontWeight: 500 }}
-                                            >
-                                                {stocktwitsLoadingMore ? (
-                                                    <><i className="fas fa-spinner fa-spin"></i> Loading...</>
-                                                ) : (
-                                                    <><i className="fas fa-plus"></i> Load More Comments</>
-                                                )}
-                                            </button>
-                                        )}
-                                    </div>
-                                ) : (
-                                    <div className="empty-state">
-                                        <i className="fas fa-comment-slash"></i>
-                                        <p>No recent posts for {symbol}</p>
-                                    </div>
-                                )}
-                            </div>
-                        </section>
-                    </div>
-                )}
-            </main>
+            </div>
         </div>
     );
 }

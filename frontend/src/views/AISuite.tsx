@@ -1,118 +1,121 @@
-// AI Suite view: the 6 AI research tools. Legacy version is 990 LOC with
-// per-tool rich UIs. This port preserves the tab shell + wires the real
-// endpoints — each tab renders the raw AI response. See
-// frontend-vercel/src/react-view-aisuite.tsx for the full styled layouts.
+// Research: the six AI tools. Each result is shown as a readable report
+// (narrative, key figures, lists, tables, bars) instead of raw JSON.
 
 import { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import { useAuth } from '../lib/auth';
+import { useSubscription } from '../lib/subscription';
 import { events, EVT } from '../lib/events';
+import { notify } from '../lib/notifications';
+import { timeAgo } from '../lib/format';
+import { Report } from '../components/ui/Report';
+import { AI_TOOLS } from './Overview';
 
-type Tab = 'brief' | 'thesis' | 'health' | 'rotation' | 'earnings' | 'portfolio';
+type Tool = 'brief' | 'thesis' | 'health' | 'rotation' | 'earnings' | 'portfolio';
+const NEEDS_SYMBOL: Tool[] = ['thesis', 'earnings'];
+const ABOUT: Record<Tool, string> = {
+    brief: 'A short read on your watchlist and the market before the open: movers, index levels, earnings this week and the headline that matters.',
+    thesis: 'Bull and bear cases for any company, with the numbers behind each point.',
+    health: 'A letter grade for your watchlist based on sector spread, volatility and how closely your stocks move together.',
+    rotation: 'Which sectors money is moving into and out of, and what that usually means.',
+    earnings: 'Sage reads the latest earnings: growth, margins, guidance and what to watch next.',
+    portfolio: 'How exposed your watchlist is, where the risk sits, and what you might rebalance.',
+};
 
-const TABS: { id: Tab; label: string; icon: string; needsSymbol: boolean }[] = [
-    { id: 'brief', label: 'Morning Brief', icon: 'fa-chart-line', needsSymbol: false },
-    { id: 'thesis', label: 'Thesis Builder', icon: 'fa-chart-bar', needsSymbol: true },
-    { id: 'health', label: 'Health Score', icon: 'fa-wave-square', needsSymbol: false },
-    { id: 'rotation', label: 'Sector Rotation', icon: 'fa-clock', needsSymbol: false },
-    { id: 'earnings', label: 'Earnings Breakdown', icon: 'fa-file-lines', needsSymbol: true },
-    { id: 'portfolio', label: 'Portfolio Guidance', icon: 'fa-circle-dot', needsSymbol: false },
-];
-
-export default function AISuite({ initialTab = 'brief' as Tab }: { initialTab?: Tab }) {
-    const [tab, setTab] = useState<Tab>(initialTab);
-    const [symbol, setSymbol] = useState('AAPL');
+export default function AISuite() {
+    const { currentUser, authReady } = useAuth();
+    const { sub } = useSubscription();
+    const [params, setParams] = useSearchParams();
+    const tool = ((params.get('tool') as Tool) || 'brief') as Tool;
+    const [symbol, setSymbol] = useState((params.get('symbol') || 'AAPL').toUpperCase());
     const [result, setResult] = useState<any>(null);
-    const [loading, setLoading] = useState(false);
-    const [upgradeRequired, setUpgradeRequired] = useState(false);
+    const [state, setState] = useState<'idle' | 'loading' | 'ok' | 'locked' | 'error'>('idle');
+    const [err, setErr] = useState('');
+    const [ranAt, setRanAt] = useState<Date | null>(null);
 
-    const run = async (currentTab: Tab, currentSymbol: string) => {
-        setLoading(true);
-        setResult(null);
-        setUpgradeRequired(false);
+    const run = async (t: Tool, sym: string, refresh = false) => {
+        if (!currentUser) { setState('locked'); return; }
+        setState('loading'); setResult(null); setErr('');
         try {
-            let data;
-            switch (currentTab) {
-                case 'brief': data = await api.ai.morningBrief(); break;
-                case 'thesis': data = await api.ai.thesis(currentSymbol); break;
-                case 'health': data = await api.ai.healthScore(); break;
-                case 'rotation': data = await api.ai.sectorRotation(); break;
-                case 'earnings': data = await api.ai.earningsBreakdown(currentSymbol); break;
-                case 'portfolio': data = await api.ai.portfolioGuidance(); break;
+            let d;
+            switch (t) {
+                case 'brief': d = await api.ai.morningBrief(refresh); break;
+                case 'thesis': d = await api.ai.thesis(sym); break;
+                case 'health': d = await api.ai.healthScore(refresh); break;
+                case 'rotation': d = await api.ai.sectorRotation(refresh); break;
+                case 'earnings': d = await api.ai.earningsBreakdown(sym); break;
+                case 'portfolio': d = await api.ai.portfolioGuidance(refresh); break;
             }
-            setResult(data);
+            setResult(d); setState('ok'); setRanAt(new Date());
         } catch (e: any) {
-            if (e?.status === 403) {
-                setUpgradeRequired(true);
-                events.emit(EVT.UPGRADE_SHOW, { reason: 'AI Suite requires Pro or Elite.' });
-            } else {
-                setResult({ error: e?.message || 'Request failed' });
-            }
-        } finally {
-            setLoading(false);
+            if (e?.status === 403) { setState('locked'); }
+            else { setErr(e?.body?.error || e?.message || 'Request failed'); setState('error'); }
         }
     };
 
     useEffect(() => {
-        const info = TABS.find((t) => t.id === tab);
-        if (info && !info.needsSymbol) run(tab, symbol);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [tab]);
+        if (!authReady) return;
+        const s = params.get('symbol');
+        if (s) setSymbol(s.toUpperCase());
+        if (!NEEDS_SYMBOL.includes(tool) || s) run(tool, (s || symbol).toUpperCase());
+        else { setState('idle'); setResult(null); }
+    }, [tool, currentUser, authReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    const info = TABS.find((t) => t.id === tab)!;
+    const pick = (t: Tool) => setParams(NEEDS_SYMBOL.includes(t) ? { tool: t, symbol } : { tool: t });
+    const label = AI_TOOLS.find((t) => t.tab === tool)?.label || 'Research';
+    const paid = sub?.tier === 'pro' || sub?.tier === 'elite';
 
     return (
-        <div className="aisuite-view">
-            <div className="view-header">
-                <h2>AI Research Suite</h2>
-            </div>
-
-            <div className="ai-tabs" style={{ display: 'flex', gap: '0.5rem', padding: '1rem 2rem', borderBottom: '1px solid rgba(255,255,255,0.08)', flexWrap: 'wrap' }}>
-                {TABS.map((t) => (
-                    <button
-                        key={t.id}
-                        className={`ai-tab-btn ${tab === t.id ? 'active' : ''}`}
-                        onClick={() => setTab(t.id)}
-                        style={{
-                            padding: '0.5rem 1rem',
-                            background: tab === t.id ? 'rgba(0, 217, 36, 0.1)' : 'transparent',
-                            border: `1px solid ${tab === t.id ? '#00D924' : 'rgba(255,255,255,0.08)'}`,
-                            borderRadius: '4px',
-                            color: tab === t.id ? '#00D924' : 'rgba(255,255,255,0.7)',
-                            cursor: 'pointer',
-                        }}
-                    >
-                        <i className={`fas ${t.icon}`} style={{ marginRight: '0.5rem' }}></i>{t.label}
-                    </button>
-                ))}
-            </div>
-
-            <div className="ai-content" style={{ padding: '1.5rem 2rem' }}>
-                <div className="ai-controls" style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '1rem' }}>
-                    {info.needsSymbol && (
-                        <input
-                            className="search-input"
-                            value={symbol}
-                            onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-                            placeholder="Enter symbol"
-                            style={{ maxWidth: '160px' }}
-                        />
-                    )}
-                    <button className="search-btn" onClick={() => run(tab, symbol)} disabled={loading}>
-                        {loading ? <><i className="fas fa-spinner fa-spin" /> Running…</> : <><i className="fas fa-play" /> Run {info.label}</>}
-                    </button>
+        <div className="view">
+            <div className="wrap">
+                <div className="page-head rise">
+                    <div><h1>Research</h1><div className="sub">SIX AI TOOLS · {paid ? `${sub?.tier?.toUpperCase()} PLAN` : 'PRO AND ELITE'}</div></div>
                 </div>
+                <div className="research">
+                    <nav aria-label="Research tools">
+                        <div className="tools">
+                            {AI_TOOLS.map((t, i) => (
+                                <button key={t.tab} className={`tool ${tool === t.tab ? 'on' : ''}`} onClick={() => pick(t.tab as Tool)} aria-current={tool === t.tab}>
+                                    <span className="n">0{i + 1}</span><span><b>{t.label}</b><span className="d">{t.desc}</span></span><span className="arr">→</span>
+                                </button>
+                            ))}
+                        </div>
+                    </nav>
+                    <section>
+                        <div className="sh" style={{ paddingTop: 0 }}>
+                            <h2 style={{ fontSize: 30, fontWeight: 900 }}>{label}</h2><span className="sage">Sage</span>
+                            <span className="r faint m xs">{ranAt && state === 'ok' ? `Run ${timeAgo(ranAt.toISOString())}` : ''}</span>
+                        </div>
+                        <p className="muted mt16" style={{ maxWidth: 720 }}>{ABOUT[tool]}</p>
+                        <form className="row mt16" onSubmit={(e) => { e.preventDefault(); setParams(NEEDS_SYMBOL.includes(tool) ? { tool, symbol } : { tool }); run(tool, symbol, true); }}>
+                            {NEEDS_SYMBOL.includes(tool) && (
+                                <label className="f" style={{ width: 160 }}>Symbol<input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} placeholder="AAPL" /></label>
+                            )}
+                            <button className="btn go" disabled={state === 'loading' || (NEEDS_SYMBOL.includes(tool) && !symbol.trim())}>
+                                {state === 'loading' ? <><span className="spin" /> Working…</> : state === 'ok' ? 'Run again' : `Run ${label.toLowerCase()}`}
+                            </button>
+                            {state === 'ok' && result && (
+                                <button type="button" className="link" onClick={() => { navigator.clipboard?.writeText(JSON.stringify(result, null, 2)).then(() => notify('Copied the raw result', 'success')).catch(() => {}); }}>Copy data</button>
+                            )}
+                        </form>
 
-                {upgradeRequired && (
-                    <div className="insight-upgrade-gate" style={{ padding: '1rem', border: '1px solid rgba(255,184,0,0.3)', borderRadius: '8px' }}>
-                        <p><i className="fas fa-lock" style={{ color: '#FFB800', marginRight: '0.5rem' }}></i>AI Suite requires Pro or Elite.</p>
-                    </div>
-                )}
-
-                {result && (
-                    <pre style={{ padding: '1rem', background: 'rgba(255,255,255,0.03)', borderRadius: '8px', color: 'rgba(255,255,255,0.85)', fontSize: '0.85rem', lineHeight: 1.55, whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '70vh', overflow: 'auto' }}>
-                        {JSON.stringify(result, null, 2)}
-                    </pre>
-                )}
+                        {state === 'loading' && <div className="mt24"><div className="skel" style={{ height: 22, width: '88%' }} /><div className="skel mt8" style={{ height: 22, width: '72%' }} /><div className="skel mt24" style={{ height: 140 }} /></div>}
+                        {state === 'locked' && (
+                            <div className="lock mt24">
+                                <b>{currentUser ? 'Research tools are part of Pro and Elite.' : 'Sign in to use the research tools.'}</b>
+                                <p>{currentUser ? 'Start a 7-day free trial to unlock the morning brief, thesis builder, health score, sector rotation, earnings breakdowns and portfolio guidance.' : 'Create a free account, then try Pro free for 7 days.'}</p>
+                                {currentUser
+                                    ? <button className="btn go" onClick={() => events.emit(EVT.UPGRADE_SHOW, { reason: 'Unlock all six research tools.' })}>See plans</button>
+                                    : <Link className="btn go" to="/?auth=signup">Create an account</Link>}
+                            </div>
+                        )}
+                        {state === 'error' && <p className="err mt24">{err}{/watchlist is empty/i.test(err) && <> <Link className="link" to="/app/watchlist">Add stocks</Link></>}</p>}
+                        {state === 'idle' && NEEDS_SYMBOL.includes(tool) && <p className="faint mt24">Enter a symbol and run.</p>}
+                        {state === 'ok' && <div className="rise"><Report data={result} /></div>}
+                        <p className="faint m xs mt32">General information, not personalised financial advice.</p>
+                    </section>
+                </div>
             </div>
         </div>
     );

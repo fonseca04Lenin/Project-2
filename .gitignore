@@ -56,3 +56,7 @@ Thumbs.db
 # Node
 node_modules/
 package-lock.json
+
+# The rebuilt frontend keeps source in src/lib and needs its lockfile to build
+!frontend/src/lib/
+!frontend/package-lock.json

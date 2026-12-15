@@ -40,7 +40,6 @@ export default defineConfig(({ mode }) => {
                     manualChunks: {
                         'react-vendor': ['react', 'react-dom', 'react-router-dom'],
                         'firebase-vendor': ['firebase/compat/app', 'firebase/compat/auth'],
-                        'chart-vendor': ['chart.js', 'recharts'],
                         'socket-vendor': ['socket.io-client'],
                     },
                 },

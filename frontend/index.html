@@ -41,7 +41,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="format-detection" content="telephone=no">
     <meta name="mobile-web-app-capable" content="yes">
-    <meta name="theme-color" content="#22c55e">
+    <meta name="theme-color" content="#0a0d0b">
 
     <!-- Dynamic canonical + Enhanced JSON-LD -->
     <script>
@@ -111,52 +111,22 @@
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="preconnect" href="https://cdnjs.cloudflare.com">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-
-    <!-- App CSS (copied verbatim from legacy project; order preserved) -->
-    <link rel="stylesheet" href="/static/css/marketpulse-landing.css">
-    <link rel="stylesheet" href="/static/css/style.css">
-    <link rel="stylesheet" href="/static/css/dashboard-redesign.css">
-    <link rel="stylesheet" href="/static/css/react-ai-chat.css">
-    <link rel="stylesheet" href="/static/css/paper-trading.css">
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        html, body {
-            width: 100%;
-            height: 100%;
-            background-color: var(--bg-primary, #000000) !important;
-            color: var(--text-primary, #ffffff) !important;
-            overflow-x: hidden;
-        }
-        #root { min-height: 100vh; width: 100%; }
-        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-        #boot-screen {
-            position: fixed; inset: 0;
-            display: flex; align-items: center; justify-content: center;
-            background: #000;
-            z-index: 9999;
-        }
-        #boot-screen .ring {
-            width: 50px; height: 50px;
-            border: 3px solid rgba(0, 217, 36, 0.2);
-            border-top-color: #00D924;
-            border-radius: 50%;
-            animation: spin 0.8s linear infinite;
-        }
+        html, body { background: #0a0d0b; color: #f3f2eb; margin: 0; }
+        #boot-screen { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #0a0d0b; z-index: 9999; }
+        #boot-screen .bar { width: 120px; height: 3px; background: #263029; overflow: hidden; position: relative; }
+        #boot-screen .bar::after { content: ""; position: absolute; inset: 0; width: 40%; background: #2bd46d; animation: boot 1s ease-in-out infinite; }
+        @keyframes boot { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
     </style>
 </head>
 <body>
     <div id="root"></div>
 
     <!-- Shown until React mounts; removed by main.tsx -->
-    <div id="boot-screen"><div class="ring"></div></div>
+    <div id="boot-screen"><div class="bar"></div></div>
 
-    <!-- Notification + modal portals, kept so legacy CSS selectors still find them -->
-    <div id="notificationContainer" class="notification-container"></div>
-    <div id="modal-root"></div>
 
     <script type="module" src="/src/main.tsx"></script>
 </body>

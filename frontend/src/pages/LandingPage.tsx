@@ -1,335 +1,217 @@
-import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+// Public landing page with sign in, sign up, password reset, Google sign-in
+// (with a username step for new Google users) and guest mode.
+
+import { FormEvent, useEffect, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { firebase, firebaseAuth } from '../lib/firebase';
-import { serverLogin, serverRegister, serverSetUsername } from '../lib/auth';
+import { serverLogin, serverRegister, serverSetUsername, useAuth } from '../lib/auth';
+import { useIndices } from '../lib/indices';
+import { arrow, fmt, pct } from '../lib/format';
+import { Logo } from '../components/ui/Icon';
+import { Ticker } from '../components/ui/Ticker';
 
-interface AuthDialogProps {
-    open: boolean;
-    onOpenChange: (open: boolean) => void;
-    mode: string;
-    onModeChange: (mode: string) => void;
+type Mode = 'signin' | 'signup' | 'forgot' | 'username';
+
+function authMessage(err: any): string {
+    switch (err?.code) {
+        case 'auth/invalid-login-credentials':
+        case 'auth/invalid-credential': return 'Wrong email or password. If you signed up with Google, use “Continue with Google”.';
+        case 'auth/user-not-found': return 'No account with this email. Create one instead.';
+        case 'auth/wrong-password': return 'Incorrect password.';
+        case 'auth/invalid-email': return 'Enter a valid email address.';
+        case 'auth/email-already-in-use': return 'This email is already registered. Sign in instead.';
+        case 'auth/weak-password': return 'Choose a stronger password (at least 6 characters).';
+        case 'auth/too-many-requests': return 'Too many attempts. Try again in a few minutes.';
+        case 'auth/popup-closed-by-user': return 'Sign-in was cancelled.';
+        case 'auth/popup-blocked': return 'Your browser blocked the sign-in window. Allow pop-ups and try again.';
+        case 'auth/account-exists-with-different-credential': return 'An account already exists with this email using a different sign-in method.';
+        default: return err?.message || 'Something went wrong. Please try again.';
+    }
 }
 
-function LandingHeader() {
-    return (
-        <header className="landing-header">
-            <div className="landing-header-container">
-                <div className="landing-header-left">
-                    <div className="landing-brand">
-                        <i className="fas fa-chart-line landing-brand-icon"></i>
-                        <span className="landing-brand-text">AI Stock Sage</span>
-                    </div>
-                </div>
-
-                <div className="landing-header-right">
-                    <nav className="landing-nav" style={{ display: 'none' }}>
-                        <a href="#features" className="landing-nav-link">Features</a>
-                        <a href="#platform" className="landing-nav-link">Platform</a>
-                        <a href="#performance" className="landing-nav-link">Performance</a>
-                        <a href="#access" className="landing-nav-link">Access</a>
-                    </nav>
-                </div>
-            </div>
-        </header>
-    );
-}
-
-function AuthDialog({ open, onOpenChange, mode, onModeChange }: AuthDialogProps) {
-    const [isLoading, setIsLoading] = useState(false);
+function AuthSheet({ mode, setMode, onClose, onDone }: { mode: Mode; setMode: (m: Mode) => void; onClose: () => void; onDone: () => void }) {
+    const [f, setF] = useState({ name: '', email: '', password: '', username: '' });
+    const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
-    const [formData, setFormData] = useState({ name: '', email: '', password: '' });
+    const [info, setInfo] = useState('');
+    const [pendingToken, setPendingToken] = useState<string | null>(null);
 
+    useEffect(() => { setError(''); setInfo(''); }, [mode]);
     useEffect(() => {
-        if (open) {
-            setError('');
-            setFormData({ name: '', email: '', password: '' });
-        }
-    }, [open, mode]);
+        const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && mode !== 'username') onClose(); };
+        window.addEventListener('keydown', k);
+        return () => window.removeEventListener('keydown', k);
+    }, [mode, onClose]);
 
-    const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-        const { name, value } = e.currentTarget;
-        setFormData((prev) => ({ ...prev, [name]: value }));
-        setError('');
-    };
+    const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => { setF({ ...f, [k]: e.target.value }); setError(''); };
 
-    const handleGoogleSignIn = async () => {
-        setIsLoading(true);
-        setError('');
-
-        try {
-            if (!firebaseAuth) throw new Error('Firebase authentication not available. Please refresh the page.');
-
-            const provider = new firebase.auth.GoogleAuthProvider();
-            provider.addScope('email');
-            provider.addScope('profile');
-
-            const result = await firebaseAuth.signInWithPopup(provider);
-            const user = result.user;
-            if (!user) throw new Error('Google sign-in returned no user.');
-
-            const idToken = await user.getIdToken();
-            const login = await serverLogin(idToken, true);
-            if (!login.ok) throw new Error(login.error || 'Google sign-in failed');
-
-            if (login.needsUsername) {
-                showUsernameDialog(login.user, idToken);
-                return;
-            }
-
-            onOpenChange(false);
-        } catch (err: any) {
-            console.error('Google sign-in error:', err);
-            let errorMessage = err.message || 'Google sign-in failed';
-            if (err.code === 'auth/popup-closed-by-user') errorMessage = 'Sign-in was cancelled. Please try again.';
-            else if (err.code === 'auth/popup-blocked') errorMessage = 'Popup was blocked. Please allow popups and try again.';
-            else if (err.code === 'auth/account-exists-with-different-credential')
-                errorMessage = 'An account already exists with this email using a different sign-in method.';
-            setError(errorMessage);
-        } finally {
-            setIsLoading(false);
-        }
-    };
-
-    const showUsernameDialog = (user: any, idToken: string) => {
-        const username = prompt(`Welcome ${user?.name ?? ''}! Please choose a username (3-20 characters):`);
-        if (!username) { setError('Username is required to complete sign-up'); return; }
-        if (username.length < 3) { setError('Username must be at least 3 characters long'); return; }
-        if (username.length > 20) { setError('Username must be less than 20 characters'); return; }
-        setUsernameForGoogleUser(idToken, username);
-    };
-
-    const setUsernameForGoogleUser = async (idToken: string, username: string) => {
-        setIsLoading(true);
-        setError('');
-        try {
-            const res = await serverSetUsername(idToken, username);
-            if (!res.ok) throw new Error(res.error || 'Failed to set username');
-            onOpenChange(false);
-        } catch (err: any) {
-            console.error('Set username error:', err);
-            setError(err.message || 'Failed to set username. Please try again.');
-        } finally {
-            setIsLoading(false);
-        }
-    };
-
-    const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    const submit = async (e: FormEvent) => {
         e.preventDefault();
-        setIsLoading(true);
-        setError('');
-
+        if (!firebaseAuth) { setError('Sign-in is unavailable. Refresh the page.'); return; }
+        setBusy(true); setError('');
         try {
-            if (!firebaseAuth) throw new Error('Firebase authentication not available. Please refresh the page.');
-
             if (mode === 'signup') {
-                if (!formData.name.trim()) throw new Error('Please enter your full name');
-                if (!formData.email.trim()) throw new Error('Please enter your email address');
-                if (formData.password.length < 6) throw new Error('Password must be at least 6 characters long');
-
-                const userCredential = await firebaseAuth.createUserWithEmailAndPassword(formData.email, formData.password);
-                await userCredential.user?.updateProfile({ displayName: formData.name });
-                const idToken = await userCredential.user!.getIdToken();
-
-                const reg = await serverRegister(formData.name, formData.email, idToken);
-                if (!reg.ok) throw new Error(reg.error || 'Registration failed');
-
-                onOpenChange(false);
-                setFormData({ name: '', email: '', password: '' });
-                setError('');
-            } else {
-                if (!formData.email.trim()) throw new Error('Please enter your email address');
-                if (!formData.password.trim()) throw new Error('Please enter your password');
-
-                let userCredential;
-                try {
-                    userCredential = await firebaseAuth.signInWithEmailAndPassword(formData.email, formData.password);
-                } catch (authError: any) {
-                    if (authError.code === 'auth/invalid-login-credentials')
-                        throw new Error("Invalid email or password. If you signed up with Google, please use the 'Continue with Google' button.");
-                    if (authError.code === 'auth/user-not-found')
-                        throw new Error('No account found with this email. Please create an account first.');
-                    if (authError.code === 'auth/wrong-password') throw new Error('Incorrect password. Please try again.');
-                    if (authError.code === 'auth/invalid-email') throw new Error('Please enter a valid email address.');
-                    throw new Error(`Authentication failed: ${authError.message}`);
-                }
-
-                const idToken = await userCredential.user!.getIdToken();
-                const login = await serverLogin(idToken, false);
-                if (!login.ok) throw new Error(login.error || 'Login failed');
-
-                onOpenChange(false);
-                setFormData({ name: '', email: '', password: '' });
-                setError('');
+                if (!f.name.trim()) throw new Error('Enter your name');
+                if (f.password.length < 6) throw new Error('Password must be at least 6 characters');
+                const cred = await firebaseAuth.createUserWithEmailAndPassword(f.email.trim(), f.password);
+                await cred.user?.updateProfile({ displayName: f.name.trim() });
+                const token = await cred.user!.getIdToken();
+                const r = await serverRegister(f.name.trim(), f.email.trim(), token);
+                if (!r.ok) throw new Error(r.error || 'Registration failed');
+                onDone();
+            } else if (mode === 'signin') {
+                const cred = await firebaseAuth.signInWithEmailAndPassword(f.email.trim(), f.password);
+                const r = await serverLogin(await cred.user!.getIdToken(), false);
+                if (!r.ok) throw new Error(r.error || 'Sign-in failed');
+                onDone();
+            } else if (mode === 'forgot') {
+                await firebaseAuth.sendPasswordResetEmail(f.email.trim());
+                setInfo(`If an account exists for ${f.email.trim()}, a reset link is on its way. Check your inbox.`);
+            } else if (mode === 'username') {
+                const u = f.username.trim();
+                if (u.length < 3 || u.length > 20) throw new Error('Usernames are 3 to 20 characters');
+                const r = await serverSetUsername(pendingToken!, u);
+                if (!r.ok) throw new Error(r.error || 'Could not set username');
+                onDone();
             }
-        } catch (err: any) {
-            console.error('Auth error:', err);
-            let errorMessage = err.message || 'Authentication failed';
-            if (err.code === 'auth/email-already-in-use') errorMessage = 'This email is already registered. Please sign in instead.';
-            else if (err.code === 'auth/weak-password') errorMessage = 'Password is too weak. Please choose a stronger password.';
-            else if (err.code === 'auth/invalid-email') errorMessage = 'Please enter a valid email address.';
-            else if (err.code === 'auth/user-not-found') errorMessage = 'No account found with this email. Please create an account.';
-            else if (err.code === 'auth/wrong-password') errorMessage = 'Incorrect password. Please try again.';
-            else if (err.code === 'auth/too-many-requests') errorMessage = 'Too many failed attempts. Please try again later.';
-            setError(errorMessage);
-        } finally {
-            setIsLoading(false);
-        }
+        } catch (err: any) { setError(authMessage(err)); }
+        setBusy(false);
     };
 
-    if (!open) return null;
+    const google = async () => {
+        if (!firebaseAuth) { setError('Sign-in is unavailable. Refresh the page.'); return; }
+        setBusy(true); setError('');
+        try {
+            const provider = new firebase.auth.GoogleAuthProvider();
+            provider.addScope('email'); provider.addScope('profile');
+            const res = await firebaseAuth.signInWithPopup(provider);
+            const token = await res.user!.getIdToken();
+            const r = await serverLogin(token, true);
+            if (!r.ok) throw new Error(r.error || 'Google sign-in failed');
+            if (r.needsUsername) { setPendingToken(token); setMode('username'); setBusy(false); return; }
+            onDone();
+        } catch (err: any) { setError(authMessage(err)); }
+        setBusy(false);
+    };
+
+    const titles: Record<Mode, string> = { signin: 'Sign in', signup: 'Create account', forgot: 'Reset password', username: 'Pick a username' };
 
     return (
-        <div className="auth-dialog-overlay" onClick={() => onOpenChange(false)}>
-            <div className="auth-dialog" onClick={(e) => e.stopPropagation()}>
-                <div className="auth-dialog-header">
-                    <h2>{mode === 'signup' ? 'Create Account' : 'Sign In'}</h2>
-                    <button className="auth-dialog-close" onClick={() => onOpenChange(false)} aria-label="Close">×</button>
+        <div className="ov" onMouseDown={(e) => { if (e.target === e.currentTarget && mode !== 'username') onClose(); }}>
+            <div className="sheet" role="dialog" aria-label={titles[mode]} style={{ maxWidth: 460 }}>
+                <div className="hd">
+                    <h2>{titles[mode]}</h2>
+                    {mode !== 'username' && <button className="btn sm" style={{ marginLeft: 'auto' }} onClick={onClose}>Close</button>}
                 </div>
-
-                <div className="auth-dialog-tabs">
-                    <button className={`auth-tab ${mode === 'signin' ? 'active' : ''}`} onClick={() => onModeChange('signin')}>Sign In</button>
-                    <button className={`auth-tab ${mode === 'signup' ? 'active' : ''}`} onClick={() => onModeChange('signup')}>Create Account</button>
-                </div>
-
-                <form onSubmit={handleSubmit} className="auth-form">
-                    {mode === 'signup' && (
-                        <div className="auth-field">
-                            <label htmlFor="name">Full Name</label>
-                            <input type="text" id="name" name="name" value={formData.name} onChange={handleInputChange} placeholder="Enter your full name" required />
+                <form className="bd" onSubmit={submit} style={{ display: 'grid', gap: 16 }}>
+                    {(mode === 'signin' || mode === 'signup') && (
+                        <div className="row" style={{ gap: 18 }}>
+                            <button type="button" className={`link ${mode === 'signin' ? '' : 'faint'}`} style={{ textDecoration: mode === 'signin' ? undefined : 'none' }} onClick={() => setMode('signin')}>Sign in</button>
+                            <button type="button" className={`link ${mode === 'signup' ? '' : 'faint'}`} style={{ textDecoration: mode === 'signup' ? undefined : 'none' }} onClick={() => setMode('signup')}>Create account</button>
                         </div>
                     )}
-
-                    <div className="auth-field">
-                        <label htmlFor="email">Email Address</label>
-                        <input type="email" id="email" name="email" value={formData.email} onChange={handleInputChange} placeholder="Enter your email" required />
-                    </div>
-
-                    <div className="auth-field">
-                        <label htmlFor="password">Password</label>
-                        <input type="password" id="password" name="password" value={formData.password} onChange={handleInputChange} placeholder="Enter your password" required minLength={6} />
-                        <div className="auth-field-footer">
-                            <a href="#forgot" className="forgot-password-link">Forgot Password?</a>
-                        </div>
-                    </div>
-
-                    {error && <div className="auth-error">{error}</div>}
-
-                    <button type="submit" className="auth-submit-btn" disabled={isLoading}>
-                        {isLoading ? (
-                            <div className="auth-spinner">
-                                <div className="spinner"></div>
-                                {mode === 'signup' ? 'Creating Account...' : 'Signing In...'}
-                            </div>
-                        ) : (
-                            mode === 'signup' ? 'Create Account' : 'Sign In'
-                        )}
-                    </button>
-
-                    <div className="auth-divider"><span className="auth-divider-text">or</span></div>
-
-                    <button type="button" className="auth-google-btn" onClick={handleGoogleSignIn} disabled={isLoading}>
-                        <svg className="auth-google-icon" viewBox="0 0 24 24" width="20" height="20">
-                            <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-                            <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-                            <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
-                            <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
-                        </svg>
-                        Continue with Google
-                    </button>
+                    {mode === 'username' && <p className="muted">Welcome! Choose a username to finish setting up your account.</p>}
+                    {mode === 'forgot' && <p className="muted">Enter the email you signed up with and we’ll send a reset link.</p>}
+                    {mode === 'signup' && <label className="f">Full name<input className="input" name="name" autoComplete="name" value={f.name} onChange={set('name')} required /></label>}
+                    {mode !== 'username' && <label className="f">Email<input className="input" type="email" name="email" autoComplete="email" value={f.email} onChange={set('email')} required /></label>}
+                    {(mode === 'signin' || mode === 'signup') && (
+                        <label className="f">Password<input className="input" type="password" name="password" autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} minLength={6} value={f.password} onChange={set('password')} required /></label>
+                    )}
+                    {mode === 'username' && <label className="f">Username<input className="input" name="username" value={f.username} onChange={set('username')} minLength={3} maxLength={20} required autoFocus /></label>}
+                    {error && <p className="err" role="alert">{error}</p>}
+                    {info && <p className="up" role="status">{info}</p>}
+                    <button className="btn go full" disabled={busy}>{busy ? <span className="spin" /> : mode === 'forgot' ? 'Send reset link' : mode === 'username' ? 'Finish' : titles[mode]}</button>
+                    {mode === 'signin' && <button type="button" className="link" style={{ justifySelf: 'start' }} onClick={() => setMode('forgot')}>Forgot your password?</button>}
+                    {mode === 'forgot' && <button type="button" className="link" style={{ justifySelf: 'start' }} onClick={() => setMode('signin')}>Back to sign in</button>}
+                    {(mode === 'signin' || mode === 'signup') && (
+                        <>
+                            <div className="faint m xs" style={{ textAlign: 'center' }}>OR</div>
+                            <button type="button" className="btn full" onClick={google} disabled={busy}>
+                                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" /><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" /><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" /><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" /></svg>
+                                Continue with Google
+                            </button>
+                        </>
+                    )}
                 </form>
             </div>
         </div>
     );
 }
 
-function HeroSection() {
-    const [authOpen, setAuthOpen] = useState(false);
-    const [authMode, setAuthMode] = useState('signup');
-    const navigate = useNavigate();
+const FEATURES = [
+    { n: '01', t: 'A watchlist that keeps up', d: 'Live prices, change since you added each stock, categories, notes and price alerts, all on one ledger.' },
+    { n: '02', t: 'Research in plain language', d: 'Morning brief, thesis builder, earnings breakdowns, sector rotation and a health score for your list.' },
+    { n: '03', t: 'Ask Sage anything', d: 'An AI assistant that knows your watchlist and notes, and links the stocks you follow.' },
+    { n: '04', t: 'Everything about a stock on one page', d: 'Charts with candles and moving averages, analyst ratings, insider trades, news, StockTwits, videos and the company network.' },
+    { n: '05', t: 'Practise before you commit', d: 'Paper trading with $100,000 of virtual cash, market and limit orders, and performance analytics.' },
+];
 
-    const handleAuthClick = (mode: string) => {
-        setAuthMode(mode);
-        setAuthOpen(true);
+export default function LandingPage() {
+    const navigate = useNavigate();
+    const { currentUser, authReady } = useAuth();
+    const [params, setParams] = useSearchParams();
+    const [mode, setMode] = useState<Mode | null>(null);
+    const idx = useIndices();
+
+    useEffect(() => {
+        const a = params.get('auth');
+        if (a === 'signin' || a === 'signup') setMode(a);
+    }, [params]);
+
+    const done = () => {
+        setMode(null);
+        const redirect = params.get('redirect');
+        navigate(redirect === 'pricing' ? '/pricing' : '/app/overview');
     };
+    const close = () => { setMode(null); if (params.get('auth')) { params.delete('auth'); setParams(params, { replace: true }); } };
 
     return (
-        <>
-            <section className="stock-watchlist-hero">
-                <div className="stock-watchlist-container">
-                    <h1 className="stock-watchlist-title">AI Stock Sage</h1>
-
-                    <p className="stock-watchlist-subtitle">AI-POWERED STOCK RESEARCH & GUIDANCE</p>
-
-                    <p className="stock-watchlist-description">
-                        Stop guessing. Start researching. AI Stock Sage gives you{' '}
-                        <span className="stock-watchlist-highlight">institutional-grade analysis</span> on any
-                        stock — earnings breakdowns, risk factors, investment theses, and plain-language
-                        guidance — all powered by AI and delivered in seconds.
-                    </p>
-
-                    <div className="stock-watchlist-actions">
-                        <button onClick={() => handleAuthClick('signup')} className="stock-watchlist-btn stock-watchlist-btn-primary">Get Started</button>
-                        <button onClick={() => handleAuthClick('signin')} className="stock-watchlist-btn stock-watchlist-btn-secondary">Sign In</button>
-                        <button
-                            onClick={() => {
-                                try { sessionStorage.setItem('guestMode', '1'); } catch { /* ignore */ }
-                                navigate('/app/overview');
-                            }}
-                            className="stock-watchlist-btn stock-watchlist-btn-ghost"
-                        >
-                            Continue as Guest
-                        </button>
+        <div>
+            <div className="wrap">
+                <header className="lhead">
+                    <Link className="brand" to="/"><Logo /><span>STOCK<i>SAGE</i></span></Link>
+                    <div className="r">
+                        <Link className="link" to="/pricing" style={{ alignSelf: 'center' }}>Pricing</Link>
+                        {authReady && currentUser
+                            ? <Link className="btn sm go" to="/app/overview">Open the app</Link>
+                            : <button className="btn sm" onClick={() => setMode('signin')}>Sign in</button>}
+                    </div>
+                </header>
+            </div>
+            <section className="hero">
+                <div className="wrap">
+                    <h1 className="rise">Research<br />stocks like<br />you mean it.</h1>
+                    <p className="rise" style={{ animationDelay: '80ms' }}>AI Stock Sage is a watchlist and research desk in one. Live prices, AI analysis in plain language, and an assistant that knows your watchlist.</p>
+                    <div className="row rise" style={{ animationDelay: '140ms' }}>
+                        {currentUser ? <Link className="btn solid" to="/app/overview">Open the app</Link> : <button className="btn solid" onClick={() => setMode('signup')}>Get started free</button>}
+                        {!currentUser && <button className="btn" onClick={() => setMode('signin')}>Sign in</button>}
+                        {!currentUser && <button className="btn" onClick={() => { try { sessionStorage.setItem('guestMode', '1'); } catch { /* ignore */ } navigate('/app/overview'); }}>Look around as a guest</button>}
+                    </div>
+                    <div className="idx mt32">
+                        {idx.map((x) => (
+                            <button key={x.symbol} className="on" tabIndex={-1}>
+                                <span className="nm">{x.name}</span>
+                                <span className="px num">{x.price != null ? <Ticker value={fmt(x.price)} /> : '—'}</span>
+                                <span className="nm">{x.pct != null ? `${arrow(x.pct)} ${pct(x.pct)}` : ' '}</span>
+                            </button>
+                        ))}
                     </div>
                 </div>
             </section>
-
-            <AuthDialog open={authOpen} onOpenChange={setAuthOpen} mode={authMode} onModeChange={setAuthMode} />
-        </>
-    );
-}
-
-function AIUsageSection() {
-    const features = [
-        { number: '01', title: 'AI Research Reports', desc: "Get a full breakdown of any stock — fundamentals, catalysts, risks — written by AI in plain language." },
-        { number: '02', title: 'Investment Thesis Guidance', desc: 'Tell the AI your thesis. It stress-tests it, finds the gaps, and tells you what the data actually supports.' },
-        { number: '03', title: 'Earnings Intelligence', desc: "AI reads every earnings report so you don't have to — surfacing what moved the stock and what to watch next." },
-        { number: '04', title: 'Ask the AI Anything', desc: 'A research assistant that knows the market. Ask about any stock, sector, or macro trend and get a sourced answer.' },
-    ];
-
-    return (
-        <section className="ai-section">
-            <div className="ai-section-inner">
-                <div className="ai-section-left">
-                    <span className="ai-section-eyebrow">Research Suite</span>
-                    <h2 className="ai-section-headline">
-                        Research smarter.<br />Decide with confidence.
-                    </h2>
-                    <p className="ai-section-aside">
-                        Every feature is built around one goal: giving you a clear, well-researched answer before you commit.
-                    </p>
+            <div className="wrap">
+                <div className="two" style={{ paddingTop: 40 }}>
+                    <div>
+                        <h2 style={{ fontSize: 'clamp(30px, 4vw, 48px)', fontWeight: 900, lineHeight: 1 }}>What you get</h2>
+                        <p className="muted mt16" style={{ fontSize: 17, maxWidth: 420 }}>Every feature is built to give you a clear, well-researched answer before you commit money.</p>
+                        <p className="mt24"><Link className="btn go" to="/pricing">See plans</Link></p>
+                    </div>
+                    <div>
+                        {FEATURES.map((f) => <div key={f.n} className="feat"><span className="n">{f.n}</span><div><h3>{f.t}</h3><p>{f.d}</p></div></div>)}
+                    </div>
                 </div>
-                <div className="ai-section-right">
-                    {features.map((f, i) => (
-                        <div className="ai-feature-row" key={i}>
-                            <span className="ai-feature-num">{f.number}</span>
-                            <div className="ai-feature-body">
-                                <span className="ai-feature-title">{f.title}</span>
-                                <span className="ai-feature-desc">{f.desc}</span>
-                            </div>
-                        </div>
-                    ))}
-                </div>
+                <p className="faint xs m" style={{ padding: '48px 0' }}>General information, not personalised financial advice. © {new Date().getFullYear()} AI Stock Sage.</p>
             </div>
-        </section>
-    );
-}
-
-export default function LandingPage() {
-    return (
-        <div className="stock-watchlist-landing">
-            <LandingHeader />
-            <HeroSection />
-            <AIUsageSection />
+            {mode && <AuthSheet mode={mode} setMode={setMode} onClose={close} onDone={done} />}
         </div>
     );
 }

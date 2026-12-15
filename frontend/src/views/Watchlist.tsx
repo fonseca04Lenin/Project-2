@@ -1,181 +1,280 @@
-import { useEffect, useRef, useState } from 'react';
-import type { WatchlistViewProps } from '../types/models';
-import { events, EVT } from '../lib/events';
+// Watchlist ledger: live prices, day change blocks, change since added,
+// categories (filter, re-assign, bulk edit), notes, sorting, a correlation
+// heatmap and clearing the list.
 
-export default function Watchlist({
-    watchlistData, onOpenDetails, onRemove, selectedCategory, onCategoryChange, categories, onAddFirstStock, onStockHover, preferences = {},
-}: WatchlistViewProps) {
-    const [displayCount, setDisplayCount] = useState(12);
-    const sentinelRef = useRef<HTMLDivElement | null>(null);
-    const showPercentChange = preferences.showPercentChange !== false;
-    const compactNumbers = preferences.compactNumbers || false;
-    const currencySymbol = ({ USD: '$', EUR: '€', GBP: '£', JPY: '¥' } as Record<string, string>)[preferences.currency || 'USD'] || '$';
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { api } from '../lib/api';
+import { useAuth } from '../lib/auth';
+import { useWatchlist, WatchItem } from '../lib/watchlist';
+import { useAlerts } from '../lib/alerts';
+import { usePrefs } from '../lib/prefs';
+import { notify } from '../lib/notifications';
+import { arrow, fmt, itemChange, itemPrice, num, pct, usd } from '../lib/format';
+import { Ticker } from '../components/ui/Ticker';
+import { Spark } from '../components/ui/Spark';
+import { Seg } from '../components/ui/Seg';
+import { Icon } from '../components/ui/Icon';
 
-    const formatStockPrice = (price: number): string => {
-        if (!price) return `${currencySymbol}0.00`;
-        if (compactNumbers && price >= 1000) {
-            if (price >= 1e9) return `${currencySymbol}${(price / 1e9).toFixed(2)}B`;
-            if (price >= 1e6) return `${currencySymbol}${(price / 1e6).toFixed(2)}M`;
-            if (price >= 1e3) return `${currencySymbol}${(price / 1e3).toFixed(2)}K`;
-        }
-        return `${currencySymbol}${price.toFixed(2)}`;
-    };
+type SortKey = 'symbol' | 'price' | 'day' | 'since' | 'category';
 
-    useEffect(() => { setDisplayCount(12); }, [selectedCategory]);
+function since(s: WatchItem): number | null {
+    const o = num(s.original_price);
+    const p = itemPrice(s);
+    return o && p ? ((p - o) / o) * 100 : null;
+}
+
+function Row({ s, i, edit, draft, setDraft, onRemove, hasAlert, sparks, categories }: {
+    s: WatchItem; i: number; edit: boolean; draft?: string; setDraft: (v: string) => void;
+    onRemove: () => void; hasAlert: boolean; sparks: boolean; categories: string[];
+}) {
+    const navigate = useNavigate();
+    const ref = useRef<HTMLTableRowElement>(null);
+    const p = itemPrice(s);
+    const c = itemChange(s);
+    const sa = since(s);
+    const prev = useRef(p);
 
     useEffect(() => {
-        const sentinel = sentinelRef.current;
-        if (!sentinel) return;
-        const observer = new IntersectionObserver((entries) => {
-            if (entries[0].isIntersecting) setDisplayCount((prev) => prev + 12);
-        }, { threshold: 0.1 });
-        observer.observe(sentinel);
-        return () => observer.disconnect();
-    }, []);
-
-    const categoryCounts: Record<string, number> = {};
-    watchlistData.forEach((stock) => {
-        const cat = stock.category || 'General';
-        categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
-    });
-
-    const filteredWatchlist = watchlistData.filter((s) => {
-        if (selectedCategory === 'All') return true;
-        const stockCategory = (s.category || 'General').toString().trim();
-        const selectedCat = selectedCategory.toString().trim();
-        return stockCategory.toLowerCase() === selectedCat.toLowerCase();
-    });
+        const el = ref.current;
+        if (el && prev.current != null && p != null && p !== prev.current) {
+            el.classList.remove('in', 'rowflash-up', 'rowflash-down');
+            void el.offsetWidth;
+            el.classList.add(p > prev.current ? 'rowflash-up' : 'rowflash-down');
+        }
+        prev.current = p;
+    }, [p]);
 
     return (
-        <div className="watchlist-view">
-            <div className="view-header">
-                <h2>My Watchlist</h2>
-                {filteredWatchlist.length > 0 && (
-                    <span style={{ color: 'rgba(255, 255, 255, 0.6)', fontSize: '0.875rem', marginLeft: '1rem' }}>
-                        {filteredWatchlist.length} {filteredWatchlist.length === 1 ? 'stock' : 'stocks'}
-                        {selectedCategory !== 'All' && ` in ${selectedCategory}`}
-                    </span>
-                )}
-            </div>
+        <tr ref={ref} className="in" style={{ animationDelay: `${Math.min(i, 12) * 35}ms` }}
+            onClick={() => !edit && navigate(`/stock/${encodeURIComponent(s.symbol)}`, { state: { isFromWatchlist: true } })}>
+            <td><div className="cell2"><span className="sym">{s.symbol}</span>{hasAlert && <span className="ai m xs" title="Has a price alert"> ◆</span>}<small>{s.company_name || s.name}</small></div></td>
+            <td className="hide-s">{sparks && <Spark symbol={s.symbol} w={110} h={30} />}</td>
+            <td className="n px">{p != null ? <Ticker value={usd(p)} /> : '—'}</td>
+            <td className="n"><span className={`blk ${c == null ? 'flat' : c >= 0 ? 'up' : 'down'}`}>{c == null ? '—' : `${arrow(c)} ${fmt(Math.abs(c))}%`}</span></td>
+            <td className={`n num ${sa == null ? 'faint' : sa >= 0 ? 'up' : 'down'}`}>{pct(sa)}</td>
+            <td className="hide-s" onClick={(e) => edit && e.stopPropagation()}>
+                {edit ? (
+                    <input className="input" style={{ height: 32, fontSize: 14, width: 140 }} list="wl-cats" value={draft ?? s.category ?? 'General'} onChange={(e) => setDraft(e.target.value)} aria-label={`Category for ${s.symbol}`} />
+                ) : <span className="m xs muted">{s.category || 'General'}</span>}
+                <datalist id="wl-cats">{categories.map((c2) => <option key={c2} value={c2} />)}</datalist>
+            </td>
+            <td className="hide-s faint small" style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.notes || '—'}</td>
+            <td onClick={(e) => e.stopPropagation()}><button className="rm" aria-label={`Remove ${s.symbol}`} onClick={onRemove}><Icon name="x" size={14} stroke={2.5} /></button></td>
+        </tr>
+    );
+}
 
-            <div className="category-filters" style={{ display: 'flex', gap: '0.5rem', padding: '1.5rem 2rem', flexWrap: 'wrap', borderBottom: '1px solid rgba(255, 255, 255, 0.1)' }}>
-                {categories.map((category) => {
-                    const count = category === 'All' ? watchlistData.length : (categoryCounts[category] || 0);
-                    return (
-                        <button
-                            key={category}
-                            onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                try { onCategoryChange && onCategoryChange(category); } catch { /* ignore */ }
-                            }}
-                            className={`filter-btn ${selectedCategory === category ? 'active' : ''}`}
-                            style={{
-                                padding: '0.625rem 1.25rem',
-                                background: selectedCategory === category ? 'linear-gradient(135deg, #00D924, #00B01F)' : 'rgba(255, 255, 255, 0.05)',
-                                border: `1px solid ${selectedCategory === category ? 'transparent' : 'rgba(255, 255, 255, 0.1)'}`,
-                                borderRadius: '4px',
-                                color: selectedCategory === category ? '#000000' : 'rgba(255, 255, 255, 0.7)',
-                                fontWeight: selectedCategory === category ? 600 : 500,
-                                cursor: 'pointer',
-                                transition: 'all 0.3s ease',
-                                fontSize: '0.875rem',
-                            }}
-                            onMouseOver={(e) => {
-                                if (selectedCategory !== category) {
-                                    e.currentTarget.style.background = 'rgba(255, 255, 255, 0.08)';
-                                    e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.2)';
-                                }
-                            }}
-                            onMouseOut={(e) => {
-                                if (selectedCategory !== category) {
-                                    e.currentTarget.style.background = 'rgba(255, 255, 255, 0.05)';
-                                    e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.1)';
-                                }
-                            }}
-                        >
-                            {category}
-                            {count > 0 && (
-                                <span style={{ marginLeft: '0.5rem', opacity: selectedCategory === category ? 1 : 0.6, fontSize: '0.75rem' }}>
-                                    ({count})
-                                </span>
-                            )}
-                        </button>
-                    );
-                })}
-            </div>
+function Correlation({ symbols }: { symbols: string[] }) {
+    const [data, setData] = useState<{ symbols: string[]; matrix: number[][]; period: string } | null>(null);
+    const [err, setErr] = useState('');
+    useEffect(() => {
+        if (symbols.length < 2) return;
+        setData(null); setErr('');
+        api.market.correlation(symbols.slice(0, 12)).then(setData).catch((e) => setErr(e?.message || 'Could not compute correlation'));
+    }, [symbols.join(',')]); // eslint-disable-line react-hooks/exhaustive-deps
 
-            {filteredWatchlist.length === 0 && selectedCategory !== 'All' && (
-                <div style={{ padding: '3rem 2rem', textAlign: 'center', color: 'rgba(255, 255, 255, 0.5)' }}>
-                    <p style={{ fontSize: '1rem', marginBottom: '0.5rem' }}>
-                        No stocks found in <strong>{selectedCategory}</strong> category
-                    </p>
-                    <p style={{ fontSize: '0.875rem' }}>Try selecting a different category or add stocks to this category</p>
+    if (symbols.length < 2) return <p className="empty">Add at least two stocks to compare how they move together.</p>;
+    if (err) return <p className="err mt16">{err}</p>;
+    if (!data) return <div className="mt16"><span className="spin" /> <span className="faint small">Computing…</span></div>;
+    const col = (v: number) => (v >= 0 ? `rgba(43,212,109,${0.1 + v * 0.9})` : `rgba(255,91,58,${0.25 + -v * 0.75})`);
+    const tpl = { gridTemplateColumns: `64px repeat(${data.symbols.length}, minmax(0, 1fr))` };
+    return (
+        <>
+            <div className="scroll">
+                <div className="corr" style={{ minWidth: 80 + data.symbols.length * 52 }}>
+                    <div style={tpl}><span />{data.symbols.map((s) => <span key={s} className="h">{s}</span>)}</div>
+                    {data.symbols.map((a, i) => (
+                        <div key={a} style={tpl}>
+                            <span className="h" style={{ justifyContent: 'start' }}>{a}</span>
+                            {data.matrix[i].map((v, j) => (
+                                <span key={j} title={`${a} / ${data.symbols[j]}: ${v.toFixed(2)}`} style={{ background: col(v), color: v > 0.55 ? 'var(--dark)' : 'var(--ink)', animation: `rise .4s ${(i + j) * 20}ms both` }}>{v.toFixed(2)}</span>
+                            ))}
+                        </div>
+                    ))}
                 </div>
-            )}
+            </div>
+            <p className="faint small mt16">Correlation of daily returns over {data.period || 'the last 90 days'}. Green: the two tend to move together. Vermilion: they move apart. Lots of deep green means less diversification.</p>
+        </>
+    );
+}
 
-            <div className="watchlist-grid">
-                {filteredWatchlist.slice(0, displayCount).map((stock, index) => (
-                    <div
-                        key={index}
-                        className="watchlist-card"
-                        data-stock-symbol={stock.symbol}
-                        role="group"
-                        aria-label={`${stock.symbol} card`}
-                        onMouseEnter={() => onStockHover && onStockHover(stock.symbol)}
-                    >
-                        <div className="card-top">
-                            <div className="stock-symbol">{stock.symbol}</div>
-                            <button className="more-btn"><i className="fas fa-ellipsis-v"></i></button>
-                        </div>
-                        <div className="stock-name">{stock.name}</div>
-                        <div className={`stock-price-large ${(stock.change_percent || 0) >= 0 ? 'positive' : 'negative'}`}>
-                            {formatStockPrice(stock.current_price || stock.price || 0)}
-                        </div>
-                        {showPercentChange && (
-                            <div className={`stock-change-large ${(stock.change_percent || 0) >= 0 ? 'positive' : 'negative'}`}>
-                                <i
-                                    className={(stock.change_percent || 0) >= 0 ? 'fas fa-arrow-trend-up' : 'fas fa-arrow-trend-down'}
-                                    style={{
-                                        marginRight: '8px',
-                                        fontSize: '18px',
-                                        fontWeight: 700,
-                                        color: (stock.change_percent || 0) >= 0 ? '#00D924' : '#ef4444',
-                                        textShadow: (stock.change_percent || 0) >= 0
-                                            ? '0 0 10px rgba(0, 217, 36, 0.7), 0 0 15px rgba(0, 217, 36, 0.5)'
-                                            : '0 0 10px rgba(239, 68, 68, 0.7), 0 0 15px rgba(239, 68, 68, 0.5)',
-                                        display: 'inline-block',
-                                        lineHeight: 1,
-                                    }}
-                                />
-                                {(stock.change_percent || 0) >= 0 ? '+' : ''}{stock.change_percent?.toFixed(2) || '0.00'}%
-                            </div>
-                        )}
-                        <div className="card-actions">
-                            <button className="card-action-btn" onClick={() => onOpenDetails && onOpenDetails(stock.symbol)}>
-                                <i className="fas fa-info-circle"></i> Details
-                            </button>
-                            <button className="card-action-btn" onClick={() => events.emit(EVT.STOCK_DETAILS_OPEN, { symbol: stock.symbol })}>
-                                <i className="fas fa-chart-line"></i> Chart
-                            </button>
-                            <button className="card-action-btn" onClick={() => onRemove && onRemove(stock.symbol)}>
-                                <i className="fas fa-trash"></i> Remove
-                            </button>
-                        </div>
+export default function Watchlist() {
+    const { currentUser } = useAuth();
+    const { items, loaded, categories, add, remove, reload } = useWatchlist();
+    const { alerts } = useAlerts();
+    const prefs = usePrefs();
+    const [cat, setCat] = useState('All');
+    const [view, setView] = useState<'table' | 'corr'>('table');
+    const [sort, setSort] = useState<{ k: SortKey; dir: 1 | -1 }>({ k: 'symbol', dir: 1 });
+    const [edit, setEdit] = useState(false);
+    const [drafts, setDrafts] = useState<Record<string, string>>({});
+    const [sym, setSym] = useState('');
+    const [newCat, setNewCat] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [confirmClear, setConfirmClear] = useState(false);
+
+    const counts = useMemo(() => {
+        const m: Record<string, number> = {};
+        items.forEach((s) => { const k = s.category || 'General'; m[k] = (m[k] || 0) + 1; });
+        return m;
+    }, [items]);
+
+    useEffect(() => { if (cat !== 'All' && !counts[cat]) setCat('All'); }, [counts, cat]);
+
+    const rows = useMemo(() => {
+        const f = items.filter((s) => cat === 'All' || (s.category || 'General').toLowerCase() === cat.toLowerCase());
+        const val = (s: WatchItem): number | string => {
+            switch (sort.k) {
+                case 'price': return itemPrice(s) ?? -Infinity;
+                case 'day': return itemChange(s) ?? -Infinity;
+                case 'since': return since(s) ?? -Infinity;
+                case 'category': return s.category || 'General';
+                default: return s.symbol;
+            }
+        };
+        return [...f].sort((a, b) => { const x = val(a), y = val(b); return (x > y ? 1 : x < y ? -1 : 0) * sort.dir; });
+    }, [items, cat, sort]);
+
+    const stats = useMemo(() => {
+        const withDay = items.filter((s) => itemChange(s) != null);
+        const best = [...withDay].sort((a, b) => itemChange(b)! - itemChange(a)!)[0];
+        const worst = [...withDay].sort((a, b) => itemChange(a)! - itemChange(b)!)[0];
+        const sinces = items.map(since).filter((v): v is number => v != null);
+        const avg = sinces.length ? sinces.reduce((a, b) => a + b, 0) / sinces.length : null;
+        const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+        return { best, worst, avg, top };
+    }, [items, counts]);
+
+    const alertSyms = useMemo(() => new Set(alerts.map((a) => a.symbol)), [alerts]);
+
+    const submit = async (e: FormEvent) => {
+        e.preventDefault();
+        if (!sym.trim()) return;
+        setBusy(true);
+        const ok = await add(sym, newCat.trim() || (cat !== 'All' ? cat : undefined));
+        setBusy(false);
+        if (ok) { setSym(''); }
+    };
+
+    const saveEdits = async () => {
+        const updates = Object.entries(drafts)
+            .filter(([s, c]) => c.trim() && c.trim() !== (items.find((i) => i.symbol === s)?.category || 'General'))
+            .map(([symbol, category]) => ({ symbol, category: category.trim() }));
+        if (!updates.length) { setEdit(false); return; }
+        setBusy(true);
+        try {
+            await api.watchlist.batch(Object.fromEntries(updates.map((u) => [u.symbol, { category: u.category }])));
+            notify(`Updated ${updates.length} categor${updates.length > 1 ? 'ies' : 'y'}`, 'success');
+        } catch {
+            // fall back to one-by-one updates
+            try {
+                await Promise.all(updates.map((u) => api.watchlist.update(u.symbol, { category: u.category })));
+                notify('Categories updated', 'success');
+            } catch (e: any) { notify(e?.message || 'Could not update categories', 'error'); }
+        }
+        setBusy(false);
+        setEdit(false);
+        setDrafts({});
+        reload();
+    };
+
+    const clearAll = async () => {
+        setBusy(true);
+        try { await api.watchlist.clear(); notify('Watchlist cleared', 'success'); reload(); }
+        catch (e: any) { notify(e?.message || 'Could not clear the watchlist', 'error'); }
+        setBusy(false);
+        setConfirmClear(false);
+    };
+
+    const th = (k: SortKey, label: string, n = false, cls = '') => (
+        <th className={`${n ? 'n' : ''} ${cls}`} aria-sort={sort.k === k ? (sort.dir === 1 ? 'ascending' : 'descending') : 'none'}>
+            <button type="button" onClick={() => setSort((s) => ({ k, dir: s.k === k ? (s.dir === 1 ? -1 : 1) : (k === 'symbol' || k === 'category' ? 1 : -1) }))}>
+                {label}{sort.k === k ? (sort.dir === 1 ? ' ↑' : ' ↓') : ''}
+            </button>
+        </th>
+    );
+
+    if (!currentUser) {
+        return (
+            <div className="view"><div className="wrap">
+                <div className="page-head"><h1>Watchlist</h1></div>
+                <p className="empty"><b>Sign in to keep a watchlist</b>Track prices live, add notes and categories, and set alerts. <Link className="link" to="/?auth=signup">Create a free account</Link></p>
+            </div></div>
+        );
+    }
+
+    return (
+        <div className="view">
+            <div className="wrap">
+                <div className="page-head rise">
+                    <div><h1>Watchlist</h1><div className="sub">{items.length} STOCK{items.length === 1 ? '' : 'S'} · LIVE PRICES</div></div>
+                    <form className="r" onSubmit={submit}>
+                        <label className="f" style={{ width: 170 }}>Add a symbol<input className="input" value={sym} onChange={(e) => setSym(e.target.value.toUpperCase())} placeholder="MSFT" autoComplete="off" /></label>
+                        <label className="f" style={{ width: 150 }}>Category<input className="input" list="wl-cats-add" value={newCat} onChange={(e) => setNewCat(e.target.value)} placeholder={cat !== 'All' ? cat : 'General'} /></label>
+                        <datalist id="wl-cats-add">{categories.map((c) => <option key={c} value={c} />)}</datalist>
+                        <button className="btn go" disabled={busy || !sym.trim()}>{busy ? <span className="spin" /> : 'Add'}</button>
+                    </form>
+                </div>
+
+                <div className="strip rise" style={{ animationDelay: '60ms' }}>
+                    <div><small>Best today</small><b>{stats.best ? <>{stats.best.symbol} <span className="up num" style={{ fontSize: 16 }}>{pct(itemChange(stats.best))}</span></> : '—'}</b></div>
+                    <div><small>Worst today</small><b>{stats.worst ? <>{stats.worst.symbol} <span className="down num" style={{ fontSize: 16 }}>{pct(itemChange(stats.worst))}</span></> : '—'}</b></div>
+                    <div><small>Average since added</small><b className={`num ${(stats.avg ?? 0) >= 0 ? 'up' : 'down'}`}>{pct(stats.avg)}</b></div>
+                    <div><small>Biggest category</small><b>{stats.top ? `${stats.top[0]} · ${stats.top[1]}` : '—'}</b></div>
+                </div>
+
+                <div className="wbar mt32">
+                    <Seg big label="Category" value={cat} onChange={setCat}
+                        options={[{ value: 'All', label: <>All<sup>{items.length}</sup></> }, ...categories.map((c) => ({ value: c, label: <>{c}<sup>{counts[c] || 0}</sup></> }))]} />
+                    <div className="r">
+                        <Seg label="View" value={view} onChange={setView} options={[{ value: 'table', label: 'Ledger' }, { value: 'corr', label: 'Correlation' }]} />
+                        {view === 'table' && (edit
+                            ? <><button className="btn sm go" onClick={saveEdits} disabled={busy}>Save</button><button className="link" onClick={() => { setEdit(false); setDrafts({}); }}>Cancel</button></>
+                            : <button className="link" onClick={() => setEdit(true)} disabled={!items.length}>Edit categories</button>)}
+                        {items.length > 0 && <button className="link" onClick={() => setConfirmClear(true)}>Clear list</button>}
                     </div>
-                ))}
-                {watchlistData.length === 0 && (
-                    <div className="empty-watchlist">
-                        <i className="fas fa-briefcase"></i>
-                        <h3>Your watchlist is empty</h3>
-                        <p>Add stocks to start tracking</p>
-                        <button className="empty-action-btn" onClick={onAddFirstStock}>Add Your First Stock</button>
+                </div>
+
+                {view === 'corr' ? <Correlation symbols={rows.map((r) => r.symbol)} /> : !loaded ? (
+                    <div>{Array.from({ length: 6 }, (_, i) => <div key={i} className="skel" style={{ height: 28, margin: '18px 0' }} />)}</div>
+                ) : items.length === 0 ? (
+                    <p className="empty"><b>Your watchlist is empty</b>Add a symbol above, or search any stock with ⌘K and press “Add to watchlist”.</p>
+                ) : (
+                    <div className="scroll">
+                        <table className="click">
+                            <thead><tr>
+                                {th('symbol', 'Name')}
+                                <th className="hide-s">Today</th>
+                                {th('price', 'Price', true)}
+                                {th('day', 'Day', true)}
+                                {th('since', 'Since added', true)}
+                                {th('category', 'Category', false, 'hide-s')}
+                                <th className="hide-s">Note</th>
+                                <th><span className="sr">Remove</span></th>
+                            </tr></thead>
+                            <tbody>
+                                {rows.map((s, i) => (
+                                    <Row key={s.symbol} s={s} i={i} edit={edit} draft={drafts[s.symbol]} categories={categories}
+                                        setDraft={(v) => setDrafts((d) => ({ ...d, [s.symbol]: v }))}
+                                        onRemove={() => remove(s.symbol)} hasAlert={alertSyms.has(s.symbol)} sparks={prefs.showSparklines} />
+                                ))}
+                            </tbody>
+                        </table>
                     </div>
                 )}
             </div>
 
-            {filteredWatchlist.length > displayCount && (
-                <div ref={sentinelRef} style={{ height: '1px', marginTop: '1rem' }} />
+            {confirmClear && (
+                <div className="ov" onMouseDown={(e) => { if (e.target === e.currentTarget) setConfirmClear(false); }}>
+                    <div className="sheet stop" role="alertdialog" aria-label="Clear watchlist" style={{ maxWidth: 460 }}>
+                        <div className="hd"><h2>Clear your watchlist?</h2></div>
+                        <div className="bd">
+                            <p className="muted">This removes all {items.length} stocks, with their notes and categories. It can’t be undone.</p>
+                            <div className="row mt24"><button className="btn danger" onClick={clearAll} disabled={busy}>{busy ? <span className="spin" /> : 'Clear everything'}</button><button className="link" onClick={() => setConfirmClear(false)}>Keep it</button></div>
+                        </div>
+                    </div>
+                </div>
             )}
         </div>
     );

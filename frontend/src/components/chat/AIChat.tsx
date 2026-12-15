@@ -1,566 +1,270 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { useAuth, getAuthHeaders as libGetAuthHeaders } from '../../lib/auth';
-import type { FirebaseUser } from '../../lib/firebase';
+// Sage AI chat: threads (create, switch, rename, delete), history, daily
+// usage limits with upgrade prompts, suggested prompts, and replies that are
+// revealed word by word. Ticker symbols in replies link to stock pages.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { api } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
+import { useWatchlist } from '../../lib/watchlist';
 import { events, EVT } from '../../lib/events';
-import { API_BASE_URL } from '../../config';
+import { notify } from '../../lib/notifications';
+import { Prose } from '../ui/Prose';
+import { Icon } from '../ui/Icon';
 
-interface ChatMessage {
-    id: number;
-    type: 'user' | 'ai' | 'assistant' | 'error';
-    content: string;
-    timestamp: Date;
+interface Msg { id: number; role: 'user' | 'ai' | 'error'; text: string; at: Date; reveal?: boolean; }
+interface Thread { thread_id: string; title?: string; preview?: string; last_updated?: string; }
+interface Usage { used: number; limit: number | null; tier: string; canSend: boolean; }
+
+const SUGGESTIONS = [
+    { text: 'How is my watchlist doing?', message: 'Analyze my watchlist performance and show me which stocks are doing best and worst today.' },
+    { text: 'Is my list too concentrated?', message: 'Is my watchlist too concentrated in one sector? What would diversify it?' },
+    { text: 'Compare AAPL, MSFT, GOOGL', message: 'Compare Apple, Microsoft and Google on growth, valuation and risk.' },
+    { text: 'Biggest movers on my list', message: 'Which stocks in my watchlist had the biggest price changes today, and why?' },
+    { text: 'Stocks under $100 to research', message: 'What are some quality stocks under $100 worth researching?' },
+    { text: 'News on my stocks', message: 'Summarise the latest news about the stocks in my watchlist.' },
+];
+
+const reduce = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+function threadDate(iso?: string) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+    if (days === 0) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (days === 1) return 'Yesterday';
+    if (days < 7) return d.toLocaleDateString([], { weekday: 'short' });
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-interface Thread {
-    thread_id: string;
-    title?: string;
-    preview?: string;
-    last_updated?: string;
+/** Reveals text a few words at a time, then hands over to full formatting. */
+function Reveal({ text, symbols, onTick }: { text: string; symbols: Set<string>; onTick: () => void }) {
+    const words = useMemo(() => text.split(/(\s+)/), [text]);
+    const [n, setN] = useState(reduce ? words.length : 0);
+    useEffect(() => {
+        if (n >= words.length) return;
+        const t = setTimeout(() => { setN((x) => Math.min(words.length, x + 4)); onTick(); }, 28);
+        return () => clearTimeout(t);
+    }, [n, words.length, onTick]);
+    return <Prose text={words.slice(0, n).join('')} symbols={symbols} />;
 }
 
-interface RateLimitInfo {
-    can_send: boolean;
-    used_today?: number;
-    daily_limit?: number;
-    tier?: string;
-}
-
-interface UsageInfo {
-    used: number;
-    limit: number | null;
-    tier: string;
-}
-
-const AIAdvisorChat: React.FC = () => {
+export default function AIChat() {
     const { currentUser } = useAuth();
-    const [messages, setMessages] = useState<ChatMessage[]>([]);
-    const [inputValue, setInputValue] = useState('');
-    const [isTyping, setIsTyping] = useState(false);
-    const [isOnline, setIsOnline] = useState(true);
-    const [rateLimitInfo, setRateLimitInfo] = useState<RateLimitInfo | null>(null);
-    const [usageInfo, setUsageInfo] = useState<UsageInfo | null>(null);
+    const { items } = useWatchlist();
+    const [params, setParams] = useSearchParams();
+    const symbols = useMemo(() => new Set(items.map((i) => i.symbol)), [items]);
 
-    // Thread state
+    const [msgs, setMsgs] = useState<Msg[]>([]);
+    const [input, setInput] = useState('');
+    const [typing, setTyping] = useState(false);
+    const [usage, setUsage] = useState<Usage | null>(null);
+    const [online, setOnline] = useState(true);
     const [threads, setThreads] = useState<Thread[]>([]);
-    const [currentThreadId, setCurrentThreadId] = useState<string | null>(null);
-    const [sidebarOpen, setSidebarOpen] = useState(true);
-    const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
-    const [renameValue, setRenameValue] = useState('');
+    const [cur, setCur] = useState<string | null>(null);
+    const [renaming, setRenaming] = useState<string | null>(null);
+    const [renameVal, setRenameVal] = useState('');
     const [loadingHistory, setLoadingHistory] = useState(false);
+    const [threadsOpen, setThreadsOpen] = useState(false);
+    const boxRef = useRef<HTMLDivElement>(null);
+    const inputRef = useRef<HTMLTextAreaElement>(null);
 
-    const messagesEndRef = useRef<HTMLDivElement | null>(null);
-    const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
-    const renameInputRef = useRef<HTMLInputElement | null>(null);
+    const scroll = useCallback(() => { const b = boxRef.current; if (b) b.scrollTop = b.scrollHeight; }, []);
+    useEffect(() => { scroll(); }, [msgs, typing, scroll]);
 
-    const scrollToBottom = useCallback(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    // prefill from ?q=
+    useEffect(() => {
+        const q = params.get('q');
+        if (q) { setInput(q); params.delete('q'); setParams(params, { replace: true }); setTimeout(() => inputRef.current?.focus(), 50); }
+    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+    useEffect(() => {
+        const t = inputRef.current;
+        if (t) { t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, 150)}px`; }
+    }, [input]);
+
+    const loadStatus = useCallback(async () => {
+        try {
+            const d: any = await api.chat.status();
+            const rl = d.rate_limit || {};
+            setUsage({ used: rl.used_today || 0, limit: rl.daily_limit ?? null, tier: rl.tier || 'free', canSend: rl.can_send !== false });
+            setOnline(d.success && d.status === 'available');
+        } catch { setOnline(false); }
+    }, []);
+
+    const switchThread = useCallback(async (id: string) => {
+        setCur(id);
+        setThreadsOpen(false);
+        setLoadingHistory(true);
+        try {
+            const d: any = await api.chat.threadHistory(id);
+            setMsgs((d.history || []).map((m: any, i: number) => ({ id: i, role: m.role === 'user' ? 'user' : 'ai', text: m.content, at: m.timestamp ? new Date(m.timestamp) : new Date() })));
+        } catch { setMsgs([]); }
+        setLoadingHistory(false);
+    }, []);
+
+    const createThread = useCallback(async () => {
+        try {
+            const d: any = await api.chat.createThread('New Chat');
+            if (d.success) { setThreads((p) => [d.thread, ...p]); setCur(d.thread.thread_id); setMsgs([]); setThreadsOpen(false); inputRef.current?.focus(); }
+        } catch { /* ignore */ }
     }, []);
 
     useEffect(() => {
-        if (currentUser) {
-            testAPIConnection(currentUser);
-            loadThreads(currentUser);
-            return;
-        }
-        setMessages([]);
-        setThreads([]);
-        setCurrentThreadId(null);
-    }, [currentUser]);
-
-    // Auto-scroll on new messages
-    useEffect(() => { scrollToBottom(); }, [messages, isTyping]);
-
-    // Auto-resize textarea
-    useEffect(() => {
-        if (chatInputRef.current) {
-            chatInputRef.current.style.height = 'auto';
-            chatInputRef.current.style.height = Math.min(chatInputRef.current.scrollHeight, 100) + 'px';
-        }
-    }, [inputValue]);
-
-    // Focus rename input when editing
-    useEffect(() => {
-        if (renamingThreadId && renameInputRef.current) {
-            renameInputRef.current.focus();
-            renameInputRef.current.select();
-        }
-    }, [renamingThreadId]);
-
-    const getAuthHeaders = async (user?: FirebaseUser | null): Promise<Record<string, string>> => {
-        const activeUser = user || currentUser;
-        const base = await libGetAuthHeaders(activeUser);
-        return { ...base, 'Content-Type': 'application/json' };
-    };
-
-    const testAPIConnection = async (user: FirebaseUser) => {
-        try {
-            const headers = await getAuthHeaders(user);
-            const res = await fetch(`${API_BASE_URL}/api/chat/status`, { headers });
-            if (!res.ok) { setIsOnline(false); return; }
-            const data = await res.json();
-            const canSend = data?.rate_limit?.can_send !== false;
-            setRateLimitInfo(data.rate_limit || null);
-            setIsOnline(data.success && data.status === 'available' && canSend);
-            if (data.rate_limit) {
-                setUsageInfo({ used: data.rate_limit.used_today || 0, limit: data.rate_limit.daily_limit, tier: data.rate_limit.tier || 'free' });
-            }
-        } catch {
-            setIsOnline(false);
-        }
-    };
-
-    // ---- Thread management ----
-
-    const loadThreads = async (user: FirebaseUser) => {
-        try {
-            const headers = await getAuthHeaders(user);
-            const res = await fetch(`${API_BASE_URL}/api/chat/threads`, { headers });
-            const data = await res.json();
-            if (data.success) {
-                const list: Thread[] = data.threads || [];
+        if (!currentUser) { setMsgs([]); setThreads([]); setCur(null); return; }
+        loadStatus();
+        (async () => {
+            try {
+                const d: any = await api.chat.listThreads();
+                const list: Thread[] = d.threads || [];
                 setThreads(list);
-                if (list.length > 0) {
-                    await switchThread(list[0].thread_id, user);
-                } else {
-                    // No threads yet — create default
-                    await createThread(user);
-                }
-            }
-        } catch (err) {
-            console.error('Failed to load threads', err);
-        }
+                if (list.length) await switchThread(list[0].thread_id); else await createThread();
+            } catch { /* ignore */ }
+        })();
+    }, [currentUser, loadStatus, switchThread, createThread]);
+
+    const deleteThread = async (id: string) => {
+        try { await api.chat.deleteThread(id); } catch { notify('Could not delete that chat', 'error'); return; }
+        const rest = threads.filter((t) => t.thread_id !== id);
+        setThreads(rest);
+        if (cur === id) { if (rest.length) switchThread(rest[0].thread_id); else createThread(); }
     };
 
-    const createThread = async (user?: FirebaseUser | null) => {
-        try {
-            const headers = await getAuthHeaders(user);
-            const res = await fetch(`${API_BASE_URL}/api/chat/threads`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ title: 'New Chat' }),
-            });
-            const data = await res.json();
-            if (data.success) {
-                const thread = data.thread as Thread;
-                setThreads(prev => [thread, ...prev]);
-                setCurrentThreadId(thread.thread_id);
-                setMessages([]);
-            }
-        } catch (err) {
-            console.error('Failed to create thread', err);
-        }
-    };
-
-    const switchThread = async (threadId: string, user?: FirebaseUser | null) => {
-        if (threadId === currentThreadId && !user) return;
-        setCurrentThreadId(threadId);
-        setLoadingHistory(true);
-        try {
-            const headers = await getAuthHeaders(user);
-            const res = await fetch(`${API_BASE_URL}/api/chat/threads/${threadId}/history`, { headers });
-            const data = await res.json();
-            if (data.success) {
-                const msgs: ChatMessage[] = (data.history || []).map((m: { role: string; content: string; timestamp?: string }, i: number) => ({
-                    id: i,
-                    type: m.role === 'user' ? 'user' : 'ai',
-                    content: m.content,
-                    timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
-                }));
-                setMessages(msgs);
-            }
-        } catch (err) {
-            console.error('Failed to load thread history', err);
-        } finally {
-            setLoadingHistory(false);
-        }
-    };
-
-    const deleteThread = async (threadId: string, e: React.MouseEvent) => {
-        e.stopPropagation();
-        try {
-            const headers = await getAuthHeaders();
-            await fetch(`${API_BASE_URL}/api/chat/threads/${threadId}`, { method: 'DELETE', headers });
-            const newList = threads.filter(t => t.thread_id !== threadId);
-            setThreads(newList);
-            if (currentThreadId === threadId) {
-                if (newList.length > 0) {
-                    await switchThread(newList[0].thread_id);
-                } else {
-                    await createThread();
-                }
-            }
-        } catch (err) {
-            console.error('Failed to delete thread', err);
-        }
-    };
-
-    const startRename = (threadId: string, currentTitle: string, e: React.MouseEvent) => {
-        e.stopPropagation();
-        setRenamingThreadId(threadId);
-        setRenameValue(currentTitle);
-    };
-
-    const commitRename = async (threadId: string) => {
-        const title = renameValue.trim();
-        setRenamingThreadId(null);
+    const commitRename = async (id: string) => {
+        const title = renameVal.trim();
+        setRenaming(null);
         if (!title) return;
-        try {
-            const headers = await getAuthHeaders();
-            await fetch(`${API_BASE_URL}/api/chat/threads/${threadId}`, {
-                method: 'PATCH', headers, body: JSON.stringify({ title }),
-            });
-            setThreads(prev => prev.map(t => t.thread_id === threadId ? { ...t, title } : t));
-        } catch (err) {
-            console.error('Failed to rename thread', err);
-        }
+        const old = threads.find((t) => t.thread_id === id)?.title;
+        if (title === old) return;
+        const apply = (v?: string) => setThreads((p) => p.map((t) => (t.thread_id === id ? { ...t, title: v } : t)));
+        apply(title);
+        try { await api.chat.renameThread(id, title); } catch { apply(old); notify('Could not rename that chat', 'error'); }
     };
 
-    // ---- Messaging ----
+    const fail = (text: string) => setMsgs((p) => [...p, { id: Date.now(), role: 'error', text, at: new Date() }]);
 
-    const sendMessage = async () => {
-        const message = inputValue.trim();
-        if (!message || isTyping) return;
-
-        if (!currentUser) {
-            setMessages(prev => [...prev,
-                { id: Date.now() - 1, type: 'user', content: message, timestamp: new Date() },
-                { id: Date.now(), type: 'assistant', content: 'Sign in to use the AI chat advisor.', timestamp: new Date() }
-            ]);
-            setInputValue('');
-            return;
-        }
-
-        if (rateLimitInfo && !rateLimitInfo.can_send) {
-            const reason = `You've used all ${rateLimitInfo.daily_limit} free AI messages for today. Upgrade to Pro for 50 messages/day.`;
+    const send = async (raw?: string) => {
+        const message = (raw ?? input).trim();
+        if (!message || typing) return;
+        if (!currentUser) { setInput(''); setMsgs((p) => [...p, { id: Date.now(), role: 'user', text: message, at: new Date() }, { id: Date.now() + 1, role: 'ai', text: 'Sign in to chat with Sage. It can read your watchlist and notes to answer.', at: new Date() }]); return; }
+        if (usage && !usage.canSend) {
+            const reason = `You've used all ${usage.limit} AI messages for today. Upgrade for more.`;
             events.emit(EVT.UPGRADE_SHOW, { reason });
-            showError(reason);
+            fail(reason);
             return;
         }
-
-        setInputValue('');
-        const userMessage: ChatMessage = { id: Date.now(), type: 'user', content: message, timestamp: new Date() };
-        setMessages(prev => [...prev, userMessage]);
-        setIsTyping(true);
-
-        // If the thread title is still 'New Chat', update it after sending
-        const isFirstMessage = messages.length === 0;
-
+        const first = msgs.length === 0;
+        setInput('');
+        setMsgs((p) => [...p, { id: Date.now(), role: 'user', text: message, at: new Date() }]);
+        setTyping(true);
         try {
-            const headers = await getAuthHeaders();
-            const response = await fetch(`${API_BASE_URL}/api/chat`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ message, thread_id: currentThreadId }),
-            });
-
-            const data = await response.json();
-            setIsTyping(false);
-
-            if (data.success) {
-                const aiMessage: ChatMessage = { id: Date.now() + 1, type: 'ai', content: data.response, timestamp: new Date() };
-                setMessages(prev => [...prev, aiMessage]);
-
-                // Auto-update thread title from first message
-                if (isFirstMessage && currentThreadId) {
-                    const autoTitle = message.length > 40 ? message.slice(0, 40) + '...' : message;
-                    setThreads(prev => prev.map(t =>
-                        t.thread_id === currentThreadId && t.title === 'New Chat'
-                            ? { ...t, title: autoTitle, preview: message.slice(0, 80), last_updated: new Date().toISOString() }
-                            : t
-                    ));
-                } else if (currentThreadId) {
-                    setThreads(prev => prev.map(t =>
-                        t.thread_id === currentThreadId
-                            ? { ...t, preview: message.slice(0, 80), last_updated: new Date().toISOString() }
-                            : t
-                    ));
-                }
-
-                if (data.usage) {
-                    setUsageInfo(data.usage);
-                    const { used, limit, tier } = data.usage as UsageInfo;
-                    if (tier === 'free' && limit !== null && used === limit - 1) {
-                        setRateLimitInfo(prev => ({ ...(prev ?? {} as RateLimitInfo), can_send: true, used_today: used, daily_limit: limit }));
-                    }
-                    if (limit !== null && used >= limit) {
-                        setRateLimitInfo(prev => ({ ...(prev ?? {} as RateLimitInfo), can_send: false, used_today: used, daily_limit: limit, tier }));
-                        setIsOnline(false);
-                    }
-                }
-                if (data.rate_limit) {
-                    setRateLimitInfo(data.rate_limit);
-                    if (data.rate_limit.can_send === false) setIsOnline(false);
-                }
-
-                const responseText = (data.response as string).toLowerCase();
-                if (responseText.includes('successfully added') || responseText.includes('successfully removed') ||
-                    (responseText.includes('added') && responseText.includes('watchlist')) ||
-                    (responseText.includes('removed') && responseText.includes('watchlist'))) {
-                    events.emit(EVT.WATCHLIST_CHANGED, { action: 'add' });
-                    setTimeout(() => events.emit(EVT.WATCHLIST_REFRESH), 500);
-                }
+            const d: any = await api.request('/api/chat', { method: 'POST', body: { message, thread_id: cur } });
+            setTyping(false);
+            if (d.success) {
+                setMsgs((p) => [...p, { id: Date.now() + 1, role: 'ai', text: d.response, at: new Date(), reveal: true }]);
+                setThreads((p) => p.map((t) => (t.thread_id === cur
+                    ? { ...t, title: first && (t.title === 'New Chat' || !t.title) ? (message.length > 40 ? `${message.slice(0, 40)}…` : message) : t.title, preview: message.slice(0, 80), last_updated: new Date().toISOString() }
+                    : t)));
+                if (d.usage) setUsage({ used: d.usage.used, limit: d.usage.limit, tier: d.usage.tier, canSend: d.usage.limit == null || d.usage.used < d.usage.limit });
+                const lower = String(d.response).toLowerCase();
+                if (lower.includes('watchlist') && (lower.includes('added') || lower.includes('removed'))) setTimeout(() => events.emit(EVT.WATCHLIST_REFRESH), 500);
             } else {
-                if (data.error === 'daily_limit_reached' || response.status === 429) {
-                    const reason = data.message || `You've used all your free AI messages for today. Upgrade for more.`;
-                    if (data.usage) setUsageInfo(data.usage);
-                    setRateLimitInfo(prev => ({ ...(prev ?? {} as RateLimitInfo), can_send: false }));
-                    setIsOnline(false);
-                    events.emit(EVT.UPGRADE_SHOW, { reason });
-                    showError(reason);
-                    return;
-                }
-                const errMsg = data.error || data.response || 'Failed to get response from AI';
-                showError(errMsg);
-                const lower = String(errMsg).toLowerCase();
-                if (lower.includes('ai service unavailable') || lower.includes('quota') || lower.includes('usage limit')) setIsOnline(false);
+                fail(d.error || d.response || 'Sage could not answer that.');
             }
-        } catch (error: any) {
-            setIsTyping(false);
-            showError(`Failed to connect to AI service: ${error.message}`);
+        } catch (e: any) {
+            setTyping(false);
+            const body = e?.body || {};
+            if (e?.status === 429 || body.error === 'daily_limit_reached') {
+                const reason = body.message || 'You’ve used all your AI messages for today. Upgrade for more.';
+                if (body.usage) setUsage({ used: body.usage.used, limit: body.usage.limit, tier: body.usage.tier, canSend: false });
+                else setUsage((u) => (u ? { ...u, canSend: false } : u));
+                events.emit(EVT.UPGRADE_SHOW, { reason });
+                fail(reason);
+            } else {
+                fail(body.error || e?.message || 'Could not reach the AI service.');
+            }
         }
     };
 
-    const showError = (message: string) => {
-        setMessages(prev => [...prev, { id: Date.now(), type: 'error', content: message, timestamp: new Date() }]);
-    };
-
-    const handleSuggestionClick = (suggestion: string) => {
-        setInputValue(suggestion);
-        chatInputRef.current?.focus();
-    };
-
-    const handleKeyPress = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
-    };
-
-    const quickSuggestions: { text: string; message: string }[] = [
-        { text: "Analyze my portfolio", message: "Analyze my watchlist performance and show me which stocks are doing best" },
-        { text: "Find stocks under $100", message: "What are some good stocks under $100 that I should consider?" },
-        { text: "Compare AAPL vs MSFT vs GOOGL", message: "Compare Apple, Microsoft, and Google - which is the best investment right now?" },
-        { text: "Biggest movers today", message: "Which stocks in my watchlist had the biggest price changes today?" },
-        { text: "Diversification ideas", message: "What stocks should I add to diversify my portfolio?" },
-        { text: "Latest news on my stocks", message: "Show me the latest news about stocks in my watchlist" }
-    ];
-
-    const escapeHtml = (str: string): string => {
-        const div = document.createElement('div');
-        div.appendChild(document.createTextNode(str));
-        return div.innerHTML;
-    };
-
-    const formatMessage = (content: string): string => {
-        const escaped = escapeHtml(content);
-        return escaped
-            .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-            .replace(/\*(.*?)\*/g, '<em>$1</em>')
-            .replace(/\n/g, '<br>');
-    };
-
-    const formatThreadDate = (iso?: string): string => {
-        if (!iso) return '';
-        try {
-            const d = new Date(iso);
-            const now = new Date();
-            const diffMs = now.getTime() - d.getTime();
-            const diffDays = Math.floor(diffMs / 86400000);
-            if (diffDays === 0) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-            if (diffDays === 1) return 'Yesterday';
-            if (diffDays < 7) return d.toLocaleDateString([], { weekday: 'short' });
-            return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-        } catch { return ''; }
-    };
-
-    const currentThread = threads.find(t => t.thread_id === currentThreadId);
+    const curThread = threads.find((t) => t.thread_id === cur);
+    const left = usage && usage.limit != null ? Math.max(0, usage.limit - usage.used) : null;
 
     return (
-        <div className="ai-advisor-chat-react">
-            {/* Thread Sidebar */}
-            <div className={`chat-thread-sidebar ${sidebarOpen ? 'open' : 'collapsed'}`}>
-                <div className="sidebar-header">
-                    <button className="new-thread-btn" onClick={() => createThread()} title="New Chat">
-                        <i className="fas fa-plus"></i>
-                        {sidebarOpen && <span>New Chat</span>}
-                    </button>
-                    <button className="sidebar-toggle-btn" onClick={() => setSidebarOpen(o => !o)} title={sidebarOpen ? 'Collapse' : 'Expand'}>
-                        <i className={`fas fa-chevron-${sidebarOpen ? 'left' : 'right'}`}></i>
-                    </button>
+        <div className="chat">
+            <div className={`threads ${threadsOpen ? 'open' : ''}`}>
+                <button className="btn sm go" onClick={createThread} disabled={!currentUser}><Icon name="plus" size={14} /> New chat</button>
+                <div className="list">
+                    {threads.length === 0 && <p className="faint small mt16">{currentUser ? 'No conversations yet.' : 'Sign in to save conversations.'}</p>}
+                    {threads.map((t) => (
+                        <div key={t.thread_id} className={`thread ${t.thread_id === cur ? 'on' : ''}`} onClick={() => switchThread(t.thread_id)} role="button" tabIndex={0}
+                            onKeyDown={(e) => { if (e.key === 'Enter') switchThread(t.thread_id); }}>
+                            {renaming === t.thread_id ? (
+                                <input autoFocus className="input" style={{ height: 30, fontSize: 14 }} value={renameVal} onChange={(e) => setRenameVal(e.target.value)} onClick={(e) => e.stopPropagation()}
+                                    onBlur={() => commitRename(t.thread_id)} onKeyDown={(e) => { if (e.key === 'Enter') commitRename(t.thread_id); if (e.key === 'Escape') setRenaming(null); }} aria-label="Conversation name" />
+                            ) : (
+                                <span style={{ minWidth: 0 }}><span className="tt" style={{ display: 'block' }}>{t.title || 'New Chat'}</span><small>{threadDate(t.last_updated)}</small></span>
+                            )}
+                            <span className="acts">
+                                <button aria-label="Rename" onClick={(e) => { e.stopPropagation(); setRenaming(t.thread_id); setRenameVal(t.title || ''); }}><Icon name="edit" size={13} /></button>
+                                <button aria-label="Delete" onClick={(e) => { e.stopPropagation(); deleteThread(t.thread_id); }}><Icon name="trash" size={13} /></button>
+                            </span>
+                        </div>
+                    ))}
                 </div>
-
-                {sidebarOpen && (
-                    <div className="thread-list">
-                        {threads.length === 0 && (
-                            <div className="thread-list-empty">No conversations yet</div>
-                        )}
-                        {threads.map(thread => (
-                            <div
-                                key={thread.thread_id}
-                                className={`thread-item ${thread.thread_id === currentThreadId ? 'active' : ''}`}
-                                onClick={() => switchThread(thread.thread_id)}
-                            >
-                                {renamingThreadId === thread.thread_id ? (
-                                    <input
-                                        ref={renameInputRef}
-                                        className="thread-rename-input"
-                                        value={renameValue}
-                                        onChange={e => setRenameValue(e.target.value)}
-                                        onBlur={() => commitRename(thread.thread_id)}
-                                        onKeyDown={e => {
-                                            if (e.key === 'Enter') commitRename(thread.thread_id);
-                                            if (e.key === 'Escape') setRenamingThreadId(null);
-                                        }}
-                                        onClick={e => e.stopPropagation()}
-                                    />
-                                ) : (
-                                    <>
-                                        <div className="thread-item-body">
-                                            <div className="thread-title">{thread.title || 'New Chat'}</div>
-                                            {thread.preview && <div className="thread-preview">{thread.preview}</div>}
-                                        </div>
-                                        <div className="thread-meta">
-                                            <span className="thread-date">{formatThreadDate(thread.last_updated)}</span>
-                                            <div className="thread-actions">
-                                                <button className="thread-action-btn" title="Rename"
-                                                    onClick={e => startRename(thread.thread_id, thread.title || 'New Chat', e)}>
-                                                    <i className="fas fa-pen"></i>
-                                                </button>
-                                                <button className="thread-action-btn delete" title="Delete"
-                                                    onClick={e => deleteThread(thread.thread_id, e)}>
-                                                    <i className="fas fa-trash"></i>
-                                                </button>
-                                            </div>
-                                        </div>
-                                    </>
-                                )}
-                            </div>
-                        ))}
+                {usage && (
+                    <div className="faint m xs" style={{ paddingTop: 16 }}>
+                        {usage.limit == null ? 'Unlimited messages · Elite' : `${usage.used} / ${usage.limit} messages today`}
+                        {usage.limit != null && <div className="meter"><i style={{ width: `${Math.min(100, (usage.used / usage.limit) * 100)}%` }} /></div>}
+                        {usage.tier === 'free' && <button className="link mt8" onClick={() => events.emit(EVT.UPGRADE_SHOW, { reason: 'Get 50 AI messages a day with Pro.' })}>Get more messages</button>}
                     </div>
                 )}
             </div>
 
-            {/* Main Chat Area */}
-            <div className="chat-main-area">
-                {/* Header */}
-                <div className="ai-chat-header">
-                    <div className="ai-chat-title">
-                        <div className="ai-robot-icon"><i className="fas fa-robot"></i></div>
-                        <h2>{currentThread ? currentThread.title : 'AI Investment Advisor'}</h2>
-                    </div>
-                    <div className="ai-status-indicator">
-                        <span className="status-text">{isOnline ? 'Online' : 'Offline'}</span>
-                    </div>
+            <div className="convo">
+                <div className="chead">
+                    <button className="ib only-m" aria-label="Conversations" onClick={() => setThreadsOpen((o) => !o)}><Icon name="menu" /></button>
+                    <h2>{curThread?.title && curThread.title !== 'New Chat' ? curThread.title : 'Sage'}</h2>
+                    <span className="faint small">{online ? 'Knows your watchlist and notes' : 'AI service is unavailable right now'}</span>
+                    {cur && msgs.length > 0 && <button className="link" style={{ marginLeft: 'auto' }} onClick={() => deleteThread(cur)}>Delete chat</button>}
                 </div>
 
-                {/* Messages Container */}
-                <div className="ai-chat-messages-container">
-                    {loadingHistory && (
-                        <div className="history-loading">
-                            <i className="fas fa-circle-notch fa-spin"></i> Loading conversation...
+                <div className="msgs" ref={boxRef} aria-live="polite">
+                    {loadingHistory ? <div><span className="spin" /></div> : msgs.length === 0 ? (
+                        <div className="welcome rise">
+                            <span className="sage">SAGE</span>
+                            <h2 className="mt8">Ask about any stock, your watchlist, or a term you don’t know.</h2>
+                            <p className="muted">Answers use live prices and your own list. Sage gives general information, not personalised financial advice.</p>
+                            {!currentUser && <p className="mt16"><Link className="btn go" to="/?auth=signup">Create a free account</Link></p>}
                         </div>
-                    )}
-
-                    {!loadingHistory && messages.length === 0 && (
-                        <div className="ai-welcome-message">
-                            <div className="ai-avatar"><i className="fas fa-robot"></i></div>
-                            <div className="welcome-content">
-                                <h4>Hi! I'm your AI Investment Advisor</h4>
-                                <p>Ask me about stocks, your watchlist performance, or get personalized investment advice. I have access to real-time market data!</p>
-                                <div className="quick-suggestions">
-                                    {quickSuggestions.map((suggestion, index) => (
-                                        <button key={index} className="suggestion-btn"
-                                            onClick={() => handleSuggestionClick(suggestion.message)}>
-                                            {suggestion.text}
-                                        </button>
-                                    ))}
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
-                    {messages.map((message) => (
-                        <div key={message.id} className={`ai-message ${message.type}`}>
-                            <div className="message-avatar">
-                                {message.type === 'user' ? <i className="fas fa-user"></i>
-                                    : message.type === 'error' ? <i className="fas fa-exclamation-triangle"></i>
-                                    : <i className="fas fa-robot"></i>}
-                            </div>
-                            <div className={`message-content ${message.type}`}>
-                                <div className="message-text"
-                                    dangerouslySetInnerHTML={{ __html: formatMessage(message.content) }} />
-                                <div className="message-time">
-                                    {message.timestamp instanceof Date
-                                        ? message.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                                        : ''}
-                                </div>
-                            </div>
+                    ) : msgs.map((m) => (
+                        <div key={m.id} className={`msg ${m.role === 'user' ? 'u' : m.role === 'error' ? 'e' : 'a'}`}>
+                            <span className={`who ${m.role === 'user' ? '' : 'sage'}`}>{m.role === 'user' ? 'YOU' : m.role === 'error' ? 'NOTICE' : 'SAGE'}</span>
+                            {m.role === 'user' || m.role === 'error' ? <div className="t">{m.text}</div>
+                                : m.reveal ? <Reveal text={m.text} symbols={symbols} onTick={scroll} />
+                                    : <Prose text={m.text} symbols={symbols} />}
                         </div>
                     ))}
-
-                    {isTyping && (
-                        <div className="ai-message ai typing">
-                            <div className="message-avatar"><i className="fas fa-robot"></i></div>
-                            <div className="message-content ai typing-indicator">
-                                <div className="typing-dots">
-                                    <div className="typing-dot"></div>
-                                    <div className="typing-dot"></div>
-                                    <div className="typing-dot"></div>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
-                    <div ref={messagesEndRef} />
+                    {typing && <div className="msg a"><span className="who sage">SAGE</span><span className="typing" aria-label="Sage is typing"><i /><i /><i /></span></div>}
                 </div>
 
-                {/* Daily Usage Bar */}
-                {usageInfo && usageInfo.limit !== null && usageInfo.tier === 'free' && (
-                    <div className="ai-daily-usage-bar">
-                        <div className="usage-bar-track">
-                            <div className="usage-bar-fill"
-                                style={{ width: `${Math.min((usageInfo.used / usageInfo.limit!) * 100, 100)}%` }}></div>
-                        </div>
-                        <div className="usage-bar-label">
-                            <span>{usageInfo.used}/{usageInfo.limit} free messages today</span>
-                            {usageInfo.used >= usageInfo.limit! ? (
-                                <button className="usage-upgrade-btn"
-                                    onClick={() => events.emit(EVT.UPGRADE_SHOW, { reason: 'Upgrade to Pro for 50 messages/day.' })}>
-                                    Upgrade for more
-                                </button>
-                            ) : usageInfo.used >= usageInfo.limit! - 1 ? (
-                                <button className="usage-upgrade-btn warning"
-                                    onClick={() => events.emit(EVT.UPGRADE_SHOW, { reason: 'You have 1 message left today. Upgrade to Pro for 50 messages/day.' })}>
-                                    1 left — Upgrade
-                                </button>
-                            ) : null}
-                        </div>
+                {msgs.length === 0 && (
+                    <div className="sugg">
+                        {SUGGESTIONS.map((s) => <button key={s.text} className="tag" onClick={() => send(s.message)} disabled={typing}>{s.text}</button>)}
                     </div>
                 )}
-
-                {/* Input Container */}
-                <div className="ai-chat-input-container">
-                    <div className="input-wrapper">
-                        <textarea
-                            ref={chatInputRef}
-                            className="ai-chat-input"
-                            placeholder="Ask me about stocks, your portfolio, or get investment advice..."
-                            value={inputValue}
-                            onChange={(e) => setInputValue(e.target.value)}
-                            onKeyPress={handleKeyPress}
-                            disabled={isTyping || !currentUser}
-                            rows={1}
-                        />
-                        <button className="ai-send-btn" onClick={sendMessage}
-                            disabled={!inputValue.trim() || isTyping || !currentUser}>
-                            <i className="fas fa-paper-plane"></i>
-                        </button>
-                    </div>
-                    <div className="ai-disclaimer">
-                        <i className="fas fa-info-circle"></i>
-                        <span>General information only — not personalized financial advice.</span>
-                    </div>
+                <div className="composer">
+                    <form onSubmit={(e) => { e.preventDefault(); send(); }}>
+                        <textarea ref={inputRef} rows={1} value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about a stock, your watchlist or a term" aria-label="Message"
+                            onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
+                        <button className="btn go" disabled={!input.trim() || typing} aria-label="Send">Send ↵</button>
+                    </form>
+                    <small>
+                        <span>{left != null ? `${left} message${left === 1 ? '' : 's'} left today · ${usage?.tier === 'pro' ? 'Pro' : usage?.tier === 'elite' ? 'Elite' : 'Free'}` : usage ? 'Unlimited · Elite' : ' '}</span>
+                        <span>Shift+Enter for a new line · general information, not advice</span>
+                    </small>
                 </div>
             </div>
         </div>
     );
-};
-
-export default AIAdvisorChat;
+}
