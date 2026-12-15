@@ -7,7 +7,7 @@ import { useWatchlist } from '../../lib/watchlist';
 import { fmt, itemPrice, itemChange, pct } from '../../lib/format';
 
 type Kind = 'stocks' | 'people' | 'companies';
-interface Hit { sym: string; title: string; sub: string; right?: string; rightClass?: string; }
+interface Hit { sym: string; title: string; sub: string; right?: string; rightClass?: string; ceo?: boolean; }
 
 export function SearchPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
     const navigate = useNavigate();
@@ -41,7 +41,7 @@ export function SearchPalette({ open, onClose }: { open: boolean; onClose: () =>
                     out = (r.results || []).map((x: any) => ({ sym: x.symbol, title: x.symbol, sub: x.name || x.display_name || '', right: x.exchange }));
                 } else if (kind === 'people') {
                     const r = await api.stocks.searchCEO(term);
-                    out = (Array.isArray(r) ? r : []).map((x) => ({ sym: x.symbol, title: x.ceo_name, sub: `CEO, ${x.company_name}`, right: x.symbol }));
+                    out = (Array.isArray(r) ? r : []).map((x) => ({ sym: x.symbol, title: x.ceo_name, sub: `CEO, ${x.company_name}`, right: x.symbol, ceo: true }));
                 } else {
                     const r = await api.stocks.searchCompanies(term);
                     out = (r.results || []).map((x) => ({ sym: x.symbol, title: x.name || x.display_name, sub: x.exchange || x.type || '', right: x.symbol }));
@@ -61,7 +61,7 @@ export function SearchPalette({ open, onClose }: { open: boolean; onClose: () =>
 
     if (!open) return null;
 
-    const go = (h: Hit) => { onClose(); navigate(`/stock/${encodeURIComponent(h.sym)}`); };
+    const go = (h: Hit) => { onClose(); navigate(`/stock/${encodeURIComponent(h.sym)}`, h.ceo ? { state: { ceo: true } } : undefined); };
 
     return (
         <div className="ov" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>

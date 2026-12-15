@@ -5,7 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 import { useAuth, signOut } from '../lib/auth';
 import { useSubscription, tierLabel } from '../lib/subscription';
-import { usePrefs, writePrefs, Prefs } from '../lib/prefs';
+import { usePrefs, writePrefs, Prefs, Currency } from '../lib/prefs';
 import { events, EVT } from '../lib/events';
 import { notify } from '../lib/notifications';
 import { openPortal } from '../lib/plans';
@@ -100,6 +100,15 @@ export default function Settings() {
                 <div className="sh mt24"><h2>Display</h2></div>
                 <Toggle k="showTape" label="Ticker tape" desc="The scrolling price strip at the top of every page." />
                 <Toggle k="showSparklines" label="Sparklines" desc="Small one-day charts in lists." />
+                <Toggle k="showPercentChange" label="Percent change" desc="Daily change next to prices in your lists." />
+                <Toggle k="compactNumbers" label="Compact prices" desc="Show prices over 1,000 as 1.25K." />
+                <Toggle k="autoRefresh" label="Auto refresh" desc="Refresh watchlist prices every two minutes, on top of live updates." />
+                <div className="alertrow" style={{ padding: '14px 0' }}>
+                    <span><b>Currency</b><br /><span className="faint small">Converts stock prices at the current rate. Alerts, paper trading and company figures stay in US dollars.</span></span>
+                    <select className="input" style={{ width: 110, marginLeft: 'auto' }} value={prefs.currency} onChange={(e) => writePrefs({ currency: e.target.value as Currency })} aria-label="Currency">
+                        <option value="USD">USD $</option><option value="EUR">EUR €</option><option value="GBP">GBP £</option><option value="JPY">JPY ¥</option>
+                    </select>
+                </div>
                 <div className="alertrow" style={{ padding: '14px 0' }}>
                     <span><b>Default chart range</b><br /><span className="faint small">What stock charts open on.</span></span>
                     <select className="input" style={{ width: 110, marginLeft: 'auto' }} value={prefs.defaultRange} onChange={(e) => writePrefs({ defaultRange: e.target.value })} aria-label="Default chart range">

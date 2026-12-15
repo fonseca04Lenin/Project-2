@@ -9,8 +9,9 @@ import { useAuth } from '../lib/auth';
 import { useWatchlist, WatchItem } from '../lib/watchlist';
 import { useAlerts } from '../lib/alerts';
 import { usePrefs } from '../lib/prefs';
+import { useMoney } from '../lib/money';
 import { notify } from '../lib/notifications';
-import { arrow, fmt, itemChange, itemPrice, num, pct, usd } from '../lib/format';
+import { arrow, fmt, itemChange, itemPrice, num, pct } from '../lib/format';
 import { Ticker } from '../components/ui/Ticker';
 import { Spark } from '../components/ui/Spark';
 import { Seg } from '../components/ui/Seg';
@@ -24,11 +25,12 @@ function since(s: WatchItem): number | null {
     return o && p ? ((p - o) / o) * 100 : null;
 }
 
-function Row({ s, i, edit, draft, setDraft, onRemove, hasAlert, sparks, categories }: {
+function Row({ s, i, edit, draft, setDraft, onRemove, hasAlert, sparks, showDay, categories }: {
     s: WatchItem; i: number; edit: boolean; draft?: string; setDraft: (v: string) => void;
-    onRemove: () => void; hasAlert: boolean; sparks: boolean; categories: string[];
+    onRemove: () => void; hasAlert: boolean; sparks: boolean; showDay: boolean; categories: string[];
 }) {
     const navigate = useNavigate();
+    const { money } = useMoney();
     const ref = useRef<HTMLTableRowElement>(null);
     const p = itemPrice(s);
     const c = itemChange(s);
@@ -50,8 +52,8 @@ function Row({ s, i, edit, draft, setDraft, onRemove, hasAlert, sparks, categori
             onClick={() => !edit && navigate(`/stock/${encodeURIComponent(s.symbol)}`, { state: { isFromWatchlist: true } })}>
             <td><div className="cell2"><span className="sym">{s.symbol}</span>{hasAlert && <span className="ai m xs" title="Has a price alert"> ◆</span>}<small>{s.company_name || s.name}</small></div></td>
             <td className="hide-s">{sparks && <Spark symbol={s.symbol} w={110} h={30} />}</td>
-            <td className="n px">{p != null ? <Ticker value={usd(p)} /> : '—'}</td>
-            <td className="n"><span className={`blk ${c == null ? 'flat' : c >= 0 ? 'up' : 'down'}`}>{c == null ? '—' : `${arrow(c)} ${fmt(Math.abs(c))}%`}</span></td>
+            <td className="n px">{p != null ? <Ticker value={money(p)} /> : '—'}</td>
+            {showDay && <td className="n"><span className={`blk ${c == null ? 'flat' : c >= 0 ? 'up' : 'down'}`}>{c == null ? '—' : `${arrow(c)} ${fmt(Math.abs(c))}%`}</span></td>}
             <td className={`n num ${sa == null ? 'faint' : sa >= 0 ? 'up' : 'down'}`}>{pct(sa)}</td>
             <td className="hide-s" onClick={(e) => edit && e.stopPropagation()}>
                 {edit ? (
@@ -247,7 +249,7 @@ export default function Watchlist() {
                                 {th('symbol', 'Name')}
                                 <th className="hide-s">Today</th>
                                 {th('price', 'Price', true)}
-                                {th('day', 'Day', true)}
+                                {prefs.showPercentChange && th('day', 'Day', true)}
                                 {th('since', 'Since added', true)}
                                 {th('category', 'Category', false, 'hide-s')}
                                 <th className="hide-s">Note</th>
@@ -257,7 +259,7 @@ export default function Watchlist() {
                                 {rows.map((s, i) => (
                                     <Row key={s.symbol} s={s} i={i} edit={edit} draft={drafts[s.symbol]} categories={categories}
                                         setDraft={(v) => setDrafts((d) => ({ ...d, [s.symbol]: v }))}
-                                        onRemove={() => remove(s.symbol)} hasAlert={alertSyms.has(s.symbol)} sparks={prefs.showSparklines} />
+                                        onRemove={() => remove(s.symbol)} hasAlert={alertSyms.has(s.symbol)} sparks={prefs.showSparklines} showDay={prefs.showPercentChange} />
                                 ))}
                             </tbody>
                         </table>

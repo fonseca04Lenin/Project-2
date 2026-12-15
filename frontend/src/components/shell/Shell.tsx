@@ -19,11 +19,11 @@ import { ErrorBoundary } from './ErrorBoundary';
 export const NAV: { to: string; label: string; match: string[] }[] = [
     { to: '/app/overview', label: 'Home', match: ['overview'] },
     { to: '/app/watchlist', label: 'Watchlist', match: ['watchlist'] },
-    { to: '/app/news', label: 'Markets', match: ['news', 'screener', 'intelligence', 'sectors', 'map', 'markets'] },
+    { to: '/app/news', label: 'Markets', match: ['news', 'hot', 'screener', 'intelligence', 'sectors', 'map', 'markets'] },
     { to: '/app/research', label: 'Research', match: ['research'] },
     { to: '/app/assistant', label: 'Sage AI', match: ['assistant'] },
     { to: '/app/paper', label: 'Paper trading', match: ['paper'] },
-    { to: '/app/learn', label: 'Learn', match: ['learn', 'whatswhat'] },
+    { to: '/app/learn', label: 'Learn', match: ['learn'] },
 ];
 
 function useMarketStatus() {

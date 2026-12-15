@@ -1,7 +1,7 @@
 // Markets: news, screeners, earnings calendar, sector performance and the
 // company headquarters map, each on its own tab (and URL).
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 import { cached } from '../lib/cache';
@@ -9,9 +9,12 @@ import { useWatchlist } from '../lib/watchlist';
 import { compact, fmt, pct, timeAgo, usd } from '../lib/format';
 import { Seg } from '../components/ui/Seg';
 import { Icon } from '../components/ui/Icon';
+import { Prose } from '../components/ui/Prose';
 import { Skeleton } from './Overview';
 import type { MarketTab } from '../components/Dashboard';
 import type { ScreenerRow } from '../types/models';
+
+const CompanyMap = lazy(() => import('./CompanyMap'));
 
 /* ---------------- News ---------------- */
 const PAGE = 12;
@@ -199,7 +202,7 @@ function SectorsTab() {
     const max = Math.max(...sorted.map((r) => Math.abs(r.change))) || 1;
     return (
         <div>
-            <p className="muted mt16">Today’s move for each sector, measured by its SPDR sector ETF. Select one to open the ETF.</p>
+            <p className="muted mt16">How each sector moved over the last five trading days, measured by its SPDR sector ETF. Select one to open the ETF.</p>
             <div className="bars mt16" style={{ gap: 12 }}>
                 {sorted.map((r) => (
                     <button key={r.name} className="bar" style={{ textAlign: 'left' }} onClick={() => r.symbol && navigate(`/stock/${r.symbol}`)}>
@@ -214,74 +217,38 @@ function SectorsTab() {
     );
 }
 
-/* ---------------- Map ---------------- */
-interface Co { symbol: string; name: string; city: string; sector: string; industry: string; marketCap: number; website: string; lat: number; lng: number; }
-const SECTOR_COLORS = ['#2bd46d', '#ffc93c', '#6fa8ff', '#ff5b3a', '#f3f2eb', '#22c463', '#c9b8ff', '#ff9e7a', '#9fe8c0', '#a8b0a6', '#ffe08a'];
-
-function MapTab() {
+/* ---------------- What's hot ---------------- */
+function HotTab() {
     const navigate = useNavigate();
-    const [cos, setCos] = useState<Co[] | null>(null);
-    const [filter, setFilter] = useState('');
-    const [hover, setHover] = useState<Co | null>(null);
-    useEffect(() => { cached('locations', 60 * 60_000, () => api.map.locations()).then((d) => setCos(d.companies || [])).catch(() => setCos([])); }, []);
-    const list = useMemo(() => {
-        const f = filter.toLowerCase();
-        return (cos || []).filter((c) => !f || `${c.name} ${c.symbol} ${c.sector} ${c.city}`.toLowerCase().includes(f));
-    }, [cos, filter]);
-    const sectors = useMemo(() => Array.from(new Set((cos || []).map((c) => c.sector || 'Other'))).sort(), [cos]);
-    const color = (s: string) => SECTOR_COLORS[sectors.indexOf(s || 'Other') % SECTOR_COLORS.length];
-
-    if (cos === null) return <Skeleton rows={8} />;
-    // Continental US frame; anything outside is clamped to the edges.
-    const W = 960, H = 520, lon0 = -125, lon1 = -66, lat0 = 24, lat1 = 50;
-    const X = (lng: number) => Math.max(8, Math.min(W - 8, ((lng - lon0) / (lon1 - lon0)) * W));
-    const Y = (lat: number) => Math.max(8, Math.min(H - 8, ((lat1 - lat) / (lat1 - lat0)) * H));
-    const maxCap = Math.max(...list.map((c) => c.marketCap || 0)) || 1;
+    const [d, setD] = useState<any>(null);
+    const [err, setErr] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const load = (fresh = false) => {
+        setBusy(true); setErr(false);
+        (fresh ? api.market.analysis() : cached('analysis', 300_000, () => api.market.analysis()))
+            .then(setD).catch(() => setErr(true)).finally(() => setBusy(false));
+    };
+    useEffect(() => { load(); }, []);
+    if (err && !d) return <p className="empty">The market read is unavailable right now. <button className="link" onClick={() => load(true)}>Try again</button></p>;
+    if (!d) return <Skeleton rows={7} />;
+    const movers: any[] = d.data?.topMovers || [];
+    const symbols = new Set<string>(movers.map((m) => m.symbol));
     return (
-        <div>
-            <div className="row mt16">
-                <input className="input" style={{ maxWidth: 360 }} value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter by name, symbol, sector or city" aria-label="Filter companies" />
-                <span className="faint m xs">{list.length} companies · dot size is market cap</span>
+        <div className="two">
+            <div>
+                <div className="sh"><h2>This week’s market</h2><span className="sage">Sage</span><div className="r"><button className="link" onClick={() => load(true)} disabled={busy}>{busy ? 'Refreshing…' : 'Refresh'}</button></div></div>
+                <div className="brief"><Prose text={String(d.analysis || '').replace(/\bundefined\b/gi, '')} symbols={symbols} /></div>
             </div>
-            <div className="chartbox mt16" style={{ background: 'var(--bg2)', height: 'auto' }}>
-                <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }} role="img" aria-label="Company headquarters across the United States">
-                    {[30, 35, 40, 45].map((lat) => <line key={lat} x1={0} x2={W} y1={Y(lat)} y2={Y(lat)} stroke="var(--line)" strokeDasharray="2 6" />)}
-                    {[-120, -110, -100, -90, -80, -70].map((lng) => <line key={lng} y1={0} y2={H} x1={X(lng)} x2={X(lng)} stroke="var(--line)" strokeDasharray="2 6" />)}
-                    {list.filter((c) => Number.isFinite(c.lat) && Number.isFinite(c.lng)).map((c, i) => {
-                        const r = 4 + Math.sqrt((c.marketCap || 0) / maxCap) * 18;
-                        return (
-                            <rect key={c.symbol} x={X(c.lng) - r / 2} y={Y(c.lat) - r / 2} width={r} height={r} fill={color(c.sector)} opacity={hover && hover.symbol !== c.symbol ? .35 : .9}
-                                style={{ cursor: 'pointer', animation: `rise .4s ${Math.min(i, 60) * 8}ms both` }}
-                                onMouseEnter={() => setHover(c)} onMouseLeave={() => setHover(null)} onClick={() => navigate(`/stock/${c.symbol}`)}>
-                                <title>{`${c.symbol} · ${c.name} · ${c.city}`}</title>
-                            </rect>
-                        );
-                    })}
-                </svg>
-                {hover && (
-                    <div style={{ position: 'absolute', left: 16, bottom: 16, background: 'var(--bg)', border: '1.5px solid var(--ink)', padding: '10px 14px', boxShadow: '5px 5px 0 var(--go)' }}>
-                        <b className="sym">{hover.symbol}</b> <span className="muted small">{hover.name}</span><br />
-                        <span className="faint m xs">{hover.city} · {hover.sector} · {compact(hover.marketCap, '$')}</span>
-                    </div>
-                )}
-            </div>
-            <div className="row mt16" style={{ gap: 14 }}>
-                {sectors.map((s) => <button key={s} className="row m xs" style={{ gap: 6 }} onClick={() => setFilter(s === filter ? '' : s)}><span style={{ width: 10, height: 10, background: color(s), display: 'inline-block' }} />{s}</button>)}
-            </div>
-            <div className="scroll mt24">
-                <table className="click">
-                    <thead><tr><th>Company</th><th>City</th><th className="hide-s">Sector</th><th className="n">Market cap</th></tr></thead>
-                    <tbody>
-                        {list.slice(0, 80).map((c) => (
-                            <tr key={c.symbol} onClick={() => navigate(`/stock/${c.symbol}`)} onMouseEnter={() => setHover(c)} onMouseLeave={() => setHover(null)}>
-                                <td><div className="cell2"><span className="sym">{c.symbol}</span><small>{c.name}</small></div></td>
-                                <td className="small">{c.city}</td>
-                                <td className="hide-s small muted">{c.sector}</td>
-                                <td className="n num">{compact(c.marketCap, '$')}</td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
+            <div>
+                <div className="sh"><h2>Biggest moves</h2><span className="r faint m xs">Last 5 days</span></div>
+                {movers.map((m) => (
+                    <button key={m.symbol} className="mover" onClick={() => navigate(`/stock/${m.symbol}`)}>
+                        <span><span className="sym">{m.symbol}</span> <span className="faint small">{m.sector}</span></span>
+                        <span className={`blk ${m.change >= 0 ? 'up' : 'down'}`}>{pct(m.change)}</span>
+                        {m.ai_reason && <span className="why muted small">{m.ai_reason}</span>}
+                    </button>
+                ))}
+                <p className="mt16"><Link className="link" to="/app/sectors">Sector performance</Link></p>
             </div>
         </div>
     );
@@ -289,6 +256,7 @@ function MapTab() {
 
 const TABS: { value: MarketTab; label: string }[] = [
     { value: 'news', label: 'News' },
+    { value: 'hot', label: 'What’s hot' },
     { value: 'screener', label: 'Screener' },
     { value: 'intelligence', label: 'Earnings' },
     { value: 'sectors', label: 'Sectors' },
@@ -300,14 +268,15 @@ export default function Markets({ tab }: { tab: MarketTab }) {
     return (
         <div className="view">
             <div className="wrap">
-                <div className="page-head rise"><div><h1>Markets</h1><div className="sub">NEWS · SCREENERS · EARNINGS · SECTORS · MAP</div></div></div>
+                <div className="page-head rise"><div><h1>Markets</h1><div className="sub">NEWS · WHAT’S HOT · SCREENERS · EARNINGS · SECTORS · MAP</div></div></div>
                 <div className="tabsline"><Seg big label="Markets sections" value={tab} onChange={(v) => navigate(`/app/${v}`)} options={TABS} /></div>
                 <div className="rise" key={tab}>
                     {tab === 'news' && <NewsTab />}
+                    {tab === 'hot' && <HotTab />}
                     {tab === 'screener' && <ScreenerTab />}
                     {tab === 'intelligence' && <CalendarTab />}
                     {tab === 'sectors' && <SectorsTab />}
-                    {tab === 'map' && <MapTab />}
+                    {tab === 'map' && <Suspense fallback={<Skeleton rows={8} />}><CompanyMap /></Suspense>}
                 </div>
             </div>
         </div>

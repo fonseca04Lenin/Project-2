@@ -14,7 +14,7 @@ const PaperTrading = lazy(() => import('./trading/PaperTrading'));
 const WhatsWhat = lazy(() => import('../views/WhatsWhat'));
 const Settings = lazy(() => import('../views/Settings'));
 
-export const MARKET_TABS = ['news', 'screener', 'intelligence', 'sectors', 'map'] as const;
+export const MARKET_TABS = ['news', 'hot', 'screener', 'intelligence', 'sectors', 'map'] as const;
 export type MarketTab = typeof MARKET_TABS[number];
 
 export default function Dashboard() {
@@ -24,7 +24,9 @@ export default function Dashboard() {
         case 'overview': return <Overview />;
         case 'watchlist': return <Watchlist />;
         case 'markets': return <Navigate to="/app/news" replace />;
+        case 'whatswhat': return <Navigate to="/app/hot" replace />;
         case 'news':
+        case 'hot':
         case 'screener':
         case 'intelligence':
         case 'sectors':
@@ -32,8 +34,7 @@ export default function Dashboard() {
         case 'research': return <AISuite />;
         case 'assistant': return <AIAssistant />;
         case 'paper': return <PaperTrading />;
-        case 'learn':
-        case 'whatswhat': return <WhatsWhat />;
+        case 'learn': return <WhatsWhat />;
         case 'settings': return <Settings />;
         default: return <Navigate to="/app/overview" replace />;
     }

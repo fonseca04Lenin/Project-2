@@ -6,6 +6,7 @@ import { api } from './api';
 import { useAuth } from './auth';
 import { events, EVT } from './events';
 import { notify } from './notifications';
+import { usePrefs } from './prefs';
 import { getSocket, joinUserRoom, joinWatchlistUpdates, onWatchlistUpdated } from './socket';
 import type { StockItem } from '../types/models';
 
@@ -34,9 +35,22 @@ const Ctx = createContext<WatchlistState | null>(null);
 
 export function WatchlistProvider({ children }: { children: ReactNode }) {
     const { currentUser, authReady } = useAuth();
+    const { autoRefresh } = usePrefs();
     const [items, setItems] = useState<WatchItem[]>([]);
     const [loading, setLoading] = useState(false);
     const [loaded, setLoaded] = useState(false);
+
+    const refreshPrices = useCallback((symbols: string[]) => {
+        symbols.forEach((sym) => {
+            api.stocks.company(sym).then((d: any) => {
+                const price = Number(d?.price);
+                if (!(price > 0)) return;
+                setItems((prev) => prev.map((x) => (x.symbol === sym
+                    ? { ...x, current_price: price, price, change_percent: Number(d.priceChangePercent ?? d.percentageChange ?? x.change_percent ?? 0) }
+                    : x)));
+            }).catch(() => {});
+        });
+    }, []);
 
     const reload = useCallback(async () => {
         if (!currentUser) { setItems([]); setLoaded(true); return; }
@@ -44,24 +58,22 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
         try {
             const list = await api.watchlist.list();
             const rows = Array.isArray(list) ? (list as WatchItem[]) : [];
-            setItems(rows);
-            // The list endpoint has no prices; fill them in until socket updates arrive.
-            rows.filter((r) => r.current_price == null && r.price == null).forEach((r) => {
-                api.stocks.company(r.symbol).then((d: any) => {
-                    const price = Number(d?.price);
-                    if (!Number.isFinite(price)) return;
-                    setItems((prev) => prev.map((x) => (x.symbol === r.symbol && x.current_price == null
-                        ? { ...x, current_price: price, price, change_percent: Number(d.priceChangePercent ?? d.percentageChange ?? 0), company_name: x.company_name && x.company_name !== x.symbol ? x.company_name : (d.name || x.company_name) }
-                        : x)));
-                }).catch(() => {});
+            setItems((prev) => {
+                const old = new Map(prev.map((x) => [x.symbol, x]));
+                return rows.map((r) => {
+                    const o = old.get(r.symbol);
+                    return o ? { ...r, current_price: r.current_price ?? o.current_price, price: r.price ?? o.price, change_percent: r.change_percent ?? o.change_percent } : r;
+                });
             });
+            // The list endpoint has no prices, so fetch them; the socket keeps them live after that.
+            refreshPrices(rows.map((r) => r.symbol));
         } catch (e: any) {
             if (e?.status !== 401) console.warn('watchlist load failed', e);
         } finally {
             setLoading(false);
             setLoaded(true);
         }
-    }, [currentUser]);
+    }, [currentUser, refreshPrices]);
 
     useEffect(() => {
         if (authReady) reload();
@@ -72,6 +84,14 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
         const b = events.on(EVT.WATCHLIST_CHANGED, () => reload());
         return () => { a(); b(); };
     }, [reload]);
+
+    // Optional refresh every two minutes, in case the live feed is quiet
+    const symbolKey = items.map((x) => x.symbol).join(',');
+    useEffect(() => {
+        if (!autoRefresh || !symbolKey) return;
+        const t = setInterval(() => { if (!document.hidden) refreshPrices(symbolKey.split(',')); }, 120_000);
+        return () => clearInterval(t);
+    }, [autoRefresh, symbolKey, refreshPrices]);
 
     // Live prices over socket.io
     useEffect(() => {

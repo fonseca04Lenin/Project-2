@@ -70,7 +70,7 @@ export function itemChange(s: { change_percent?: number; priceChangePercent?: nu
 
 export function cleanCEO(name?: string): string {
     if (!name || name === '-') return '—';
-    const cleaned = name.replace(/^(Mr\.?|Ms\.?|Mrs\.?|Miss\.?|Dr\.?|Prof\.?|Professor\.?)\s+/gi, '').trim();
+    const cleaned = name.replace(/^(Mr\.?|Ms\.?|Mrs\.?|Miss\.?|Dr\.?|Prof\.?|Professor\.?)\s+/gi, '').replace(/,?\s+(Jr\.?|Sr\.?|II|III|IV|Ph\.?\s?D\.?|M\.?D\.?|CPA|CFA|MBA|Esq\.?)(?=,|\s|$)/gi, '').trim();
     const parts = cleaned.split(/\s+/).filter(Boolean);
     return parts.length > 2 ? `${parts[0]} ${parts[parts.length - 1]}` : cleaned;
 }

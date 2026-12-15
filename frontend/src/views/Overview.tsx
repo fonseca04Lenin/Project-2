@@ -11,8 +11,9 @@ import { useWatchlist } from '../lib/watchlist';
 import { useSubscription } from '../lib/subscription';
 import { useIndices } from '../lib/indices';
 import { usePrefs } from '../lib/prefs';
+import { useMoney } from '../lib/money';
 import { events, EVT } from '../lib/events';
-import { arrow, fmt, itemChange, itemPrice, pct, timeAgo, usd } from '../lib/format';
+import { arrow, fmt, itemChange, itemPrice, pct, timeAgo } from '../lib/format';
 import { PriceChart, Bar, Range, RANGE_LABEL, hoverLabel } from '../components/chart/PriceChart';
 import { Ticker } from '../components/ui/Ticker';
 import { Spark } from '../components/ui/Spark';
@@ -149,6 +150,7 @@ function MorningRead() {
                 <div className="row mt16">
                     <Link className="btn sm" to="/app/research?tool=brief">{paid ? 'Open the full brief' : 'Get the personal brief'}</Link>
                     <Link className="link" to="/app/assistant">Ask a follow-up</Link>
+                    <Link className="link" to="/app/hot">What’s hot</Link>
                 </div>
             </div>
         </div>
@@ -158,6 +160,7 @@ function MorningRead() {
 function Movers() {
     const navigate = useNavigate();
     const prefs = usePrefs();
+    const { money } = useMoney();
     const [movers, setMovers] = useState<Mover[] | null>(null);
     const [tab, setTab] = useState<'up' | 'down'>('up');
     useEffect(() => {
@@ -170,12 +173,12 @@ function Movers() {
     const list = (movers || []).filter((m) => (tab === 'up' ? m.change >= 0 : m.change < 0)).sort((a, b) => (tab === 'up' ? b.change - a.change : a.change - b.change)).slice(0, 6);
     return (
         <div>
-            <div className="sh"><h2>Movers</h2><div className="r"><Seg value={tab} onChange={setTab} label="Movers" options={[{ value: 'up', label: 'Gainers' }, { value: 'down', label: 'Losers' }]} /></div></div>
+            <div className="sh"><h2>Movers</h2><Link className="faint m xs" to="/app/hot">Last 5 days</Link><div className="r"><Seg value={tab} onChange={setTab} label="Movers" options={[{ value: 'up', label: 'Gainers' }, { value: 'down', label: 'Losers' }]} /></div></div>
             {movers === null ? <Skeleton rows={5} /> : list.length === 0 ? <p className="empty">No {tab === 'up' ? 'gainers' : 'losers'} right now.</p> : list.map((m, i) => (
                 <button key={m.symbol} className="lrow rise" style={{ animationDelay: `${i * 40}ms` }} onClick={() => navigate(`/stock/${m.symbol}`)}>
                     <span><span className="sym">{m.symbol}</span><span className="co" title={(m as any).ai_reason || ''}>{(m as any).ai_reason || m.name || m.sector || ''}</span></span>
                     <span>{prefs.showSparklines && <Spark symbol={m.symbol} up={m.change >= 0} />}</span>
-                    <span className="pr">{usd(m.price)}<small className={m.change >= 0 ? 'up' : 'down'}>{pct(m.change)}</small></span>
+                    <span className="pr">{money(m.price)}<small className={m.change >= 0 ? 'up' : 'down'}>{pct(m.change)}</small></span>
                 </button>
             ))}
         </div>
@@ -210,6 +213,7 @@ function HomeWatchlist() {
     const { items, loaded } = useWatchlist();
     const { currentUser } = useAuth();
     const prefs = usePrefs();
+    const { money } = useMoney();
     const navigate = useNavigate();
     return (
         <div>
@@ -225,7 +229,7 @@ function HomeWatchlist() {
                     <button key={s.symbol} className="lrow" onClick={() => navigate(`/stock/${s.symbol}`, { state: { isFromWatchlist: true } })}>
                         <span><span className="sym">{s.symbol}</span><span className="co">{s.company_name || s.name}</span></span>
                         <span>{prefs.showSparklines && <Spark symbol={s.symbol} />}</span>
-                        <span className="pr">{p != null ? <Ticker value={usd(p)} /> : '—'}<small className={(c ?? 0) >= 0 ? 'up' : 'down'}>{pct(c)}</small></span>
+                        <span className="pr">{p != null ? <Ticker value={money(p)} /> : '—'}{prefs.showPercentChange && <small className={(c ?? 0) >= 0 ? 'up' : 'down'}>{pct(c)}</small>}</span>
                     </button>
                 );
             })}

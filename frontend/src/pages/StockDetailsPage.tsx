@@ -4,13 +4,14 @@
 // price alerts and notes.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../lib/api';
 import { cached } from '../lib/cache';
 import { useAuth } from '../lib/auth';
 import { useWatchlist } from '../lib/watchlist';
 import { useAlerts, isTriggered } from '../lib/alerts';
 import { usePrefs } from '../lib/prefs';
+import { useMoney } from '../lib/money';
 import { events, EVT } from '../lib/events';
 import { notify } from '../lib/notifications';
 import { trackStockView, untrackStockView } from '../lib/socket';
@@ -20,6 +21,7 @@ import { Ticker } from '../components/ui/Ticker';
 import { Seg, Ranges } from '../components/ui/Seg';
 import { Prose } from '../components/ui/Prose';
 import { Icon } from '../components/ui/Icon';
+import { CEODialog } from '../components/modals/CEODialog';
 import { NetworkGraph } from './CompanyNetworkPage';
 
 type Tab = 'ov' | 'news' | 'social' | 'videos' | 'network';
@@ -361,6 +363,9 @@ export default function StockDetailsPage() {
     const { currentUser } = useAuth();
     const wl = useWatchlist();
     const prefs = usePrefs();
+    const { money, currency } = useMoney();
+    const location = useLocation();
+    const [ceoOpen, setCeoOpen] = useState(!!(location.state as any)?.ceo);
     const item = wl.items.find((i) => i.symbol === symbol);
     const inWatchlist = !!item;
     const isIndex = symbol.startsWith('^');
@@ -386,11 +391,14 @@ export default function StockDetailsPage() {
 
     useEffect(() => {
         let live = true;
-        setStock(null); setDetails(null); setError(null); setTab('ov'); setHover(null); setFullDesc(false);
+        setStock(null); setDetails(null); setError(null); setTab('ov'); setHover(null); setFullDesc(false); setCeoOpen(!!(location.state as any)?.ceo);
         api.stocks.company(symbol).then((d) => {
             if (!live) return;
+            // The company endpoint often returns the ticker as the name; the description opens with the real one.
+            const real = (!d?.name || d.name === symbol) && String(d?.description || '').match(/^(?:The )?[A-Z][\w&.,'’ -]{1,60}?(?:Incorporated|Inc\.|Corporation|Corp\.|Company|plc|Ltd\.|Limited|N\.V\.|S\.A\.|Group|& Co\.)(?=[\s,])/)?.[0];
+            if (real) d = { ...d, name: real };
             setStock(d);
-            // The company endpoint sometimes returns the ticker as the name; look the real one up.
+            // Otherwise look it up.
             if (!symbol.startsWith('^') && (!d?.name || d.name === symbol)) {
                 api.stocks.searchStocks(symbol).then((r) => {
                     const hit = (r.results || []).find((x: any) => String(x.symbol).toUpperCase() === symbol);
@@ -464,9 +472,9 @@ export default function StockDetailsPage() {
                     <div>
                         <h1>{stock ? name : <span className="skel" style={{ display: 'inline-block', width: 280, height: 40 }} />}</h1>
                         <div className="row" style={{ alignItems: 'baseline', gap: 18, marginTop: 10 }}>
-                            <span className="pricebig num">{shown != null ? <Ticker value={isIndex ? fmt(shown) : usd(shown)} /> : '—'}</span>
+                            <span className="pricebig num">{shown != null ? <Ticker value={isIndex ? fmt(shown) : money(shown)} /> : '—'}</span>
                             <span className="chg" style={{ fontSize: 16 }}>
-                                {chg != null && <span className={chg >= 0 ? 'up' : 'down'}>{arrow(chg)} {isIndex ? fmt(Math.abs(chg)) : usd(Math.abs(chg))} ({pct(chgPct)})</span>}
+                                {chg != null && <span className={chg >= 0 ? 'up' : 'down'}>{arrow(chg)} {isIndex ? fmt(Math.abs(chg)) : money(Math.abs(chg))} ({pct(chgPct)})</span>}
                                 {' '}<span className="faint">{hover ? hoverLabel(hover, range) : RANGE_LABEL[range]}</span>
                             </span>
                         </div>
@@ -506,18 +514,18 @@ export default function StockDetailsPage() {
                             <div className="rise">
                                 {!isIndex && <Insight symbol={symbol} />}
                                 {!isIndex && <Ratings symbol={symbol} />}
-                                <div className="sh"><h2>Key statistics</h2></div>
+                                <div className="sh"><h2>Key statistics</h2>{currency !== 'USD' && !isIndex && <span className="r faint m xs">Prices converted to {currency}</span>}</div>
                                 <div className="ledger">
                                     {!isIndex && <div><span>Market cap</span><i /><b>{compact(stock?.marketCap, '$')}</b></div>}
                                     {!isIndex && <div><span>P/E ratio</span><i /><b>{num(stock?.peRatio) != null ? fmt(num(stock?.peRatio)) : dash(stock?.peRatio)}</b></div>}
                                     {!isIndex && <div><span>Dividend yield</span><i /><b>{divText}</b></div>}
                                     <div><span>Volume</span><i /><b>{compact(stock?.volume)}</b></div>
-                                    <div><span>52-week high</span><i /><b>{hi != null ? fmt(hi) : '—'}</b></div>
-                                    <div><span>52-week low</span><i /><b>{lo != null ? fmt(lo) : '—'}</b></div>
+                                    <div><span>52-week high</span><i /><b>{hi != null ? (isIndex ? fmt(hi) : money(hi)) : '—'}</b></div>
+                                    <div><span>52-week low</span><i /><b>{lo != null ? (isIndex ? fmt(lo) : money(lo)) : '—'}</b></div>
                                 </div>
                                 {lo != null && hi != null && livePrice != null && hi > lo && (
                                     <div className="mt16 m xs faint">
-                                        <div className="row" style={{ justifyContent: 'space-between' }}><span>52W LOW {fmt(lo)}</span><span>NOW {fmt(livePrice)}</span><span>HIGH {fmt(hi)}</span></div>
+                                        <div className="row" style={{ justifyContent: 'space-between' }}><span>52W LOW {isIndex ? fmt(lo) : money(lo)}</span><span>NOW {isIndex ? fmt(livePrice) : money(livePrice)}</span><span>HIGH {isIndex ? fmt(hi) : money(hi)}</span></div>
                                         <div className="rangebar"><i style={{ left: `${Math.max(0, Math.min(100, ((livePrice - lo) / (hi - lo)) * 100))}%` }} /></div>
                                     </div>
                                 )}
@@ -530,7 +538,7 @@ export default function StockDetailsPage() {
                                 )}
                                 {!isIndex && (
                                     <div className="ledger">
-                                        <div><span>CEO</span><i /><b>{cleanCEO(stock?.ceo)}</b></div>
+                                        <div><span>CEO</span><i /><b>{stock?.ceo && stock.ceo !== '-' ? <button className="link" onClick={() => setCeoOpen(true)}>{cleanCEO(stock.ceo)}</button> : '—'}</b></div>
                                         <div><span>Headquarters</span><i /><b>{dash(stock?.headquarters)}</b></div>
                                         <div><span>Sector</span><i /><b>{dash(stock?.sector)}</b></div>
                                         <div><span>Industry</span><i /><b>{dash(stock?.industry)}</b></div>
@@ -558,7 +566,7 @@ export default function StockDetailsPage() {
                                 <div className="sblock" style={{ paddingTop: 0 }}>
                                     <h3>Your position<small>{item?.category || 'General'}</small></h3>
                                     <div className="ledger one">
-                                        <div><span>Added at</span><i /><b>{usd(entry)}</b></div>
+                                        <div><span>Added at</span><i /><b>{money(entry)}</b></div>
                                         <div><span>Since added</span><i /><b className={(sinceAdded ?? 0) >= 0 ? 'up' : 'down'}>{pct(sinceAdded)}</b></div>
                                         <div><span>Added on</span><i /><b>{shortDate(details?.date_added || item?.date_added)}</b></div>
                                         <div><span>Category</span><i /><b>
@@ -588,6 +596,7 @@ export default function StockDetailsPage() {
                     )}
                 </div>
             </div>
+            {ceoOpen && stock?.ceo && stock.ceo !== '-' && <CEODialog name={stock.ceo} company={name} symbol={symbol} onClose={() => setCeoOpen(false)} />}
         </div>
     );
 }
