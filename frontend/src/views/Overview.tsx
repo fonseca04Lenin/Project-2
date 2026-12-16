@@ -130,7 +130,7 @@ function MorningRead() {
             }
             try {
                 const r = await cached('analysis', 300_000, () => api.market.analysis());
-                if (live) { setText(r.analysis || null); setKind('market'); setStamp(r.generated_at ? timeAgo(r.generated_at) : ''); }
+                if (live) { setText(r.analysis || null); setErr(!r.analysis); setKind('market'); setStamp(r.generated_at ? timeAgo(r.generated_at) : ''); }
             } catch { if (live) setErr(true); }
         })();
         return () => { live = false; };

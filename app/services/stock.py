@@ -285,7 +285,7 @@ class NewsAPI:
             if response.status_code == 200:
                 articles = response.json()
                 if not isinstance(articles, list):
-                    return self.get_fallback_news()
+                    return []
 
                 news_items = self._dedupe_images(
                     [self._format_article(a) for a in articles if a.get('headline')]
@@ -302,10 +302,10 @@ class NewsAPI:
                 return news_items[start:start + limit]
             else:
                 logger.error("Finnhub news error: %s", response.status_code)
-                return self.get_fallback_news()
+                return []
         except Exception as e:
             logger.error("Error fetching market news: %s", e)
-            return self.get_fallback_news()
+            return []
 
     def get_company_news(self, symbol, limit=5, page=1):
         """Get company-specific news from Finnhub"""
@@ -338,23 +338,6 @@ class NewsAPI:
         except Exception as e:
             logger.error("Error fetching company news for %s: %s", symbol, e)
             return []
-
-    def get_fallback_news(self):
-        """Fallback news when API fails"""
-        return [
-            {
-                'title': 'Market Update: Stocks Show Mixed Performance',
-                'link': '#',
-                'published_at': datetime.now().strftime('%Y-%m-%d %H:%M'),
-                'source': 'Market Update'
-            },
-            {
-                'title': 'Trading Volume Remains Strong Across Major Indices',
-                'link': '#',
-                'published_at': datetime.now().strftime('%Y-%m-%d %H:%M'),
-                'source': 'Market Update'
-            }
-        ]
 
 
 # =============================================================================

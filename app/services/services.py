@@ -291,34 +291,29 @@ rate_limiter = RateLimiter(max_requests=20, window_seconds=60)
 # ---------------------------------------------------------------------------
 
 def authenticate_request():
-    """Authenticate the current request via Flask-Login session or Bearer token."""
+    """Authenticate the current request via Bearer token or Flask-Login session.
+
+    A token names who is signed in right now, so it wins over the session cookie,
+    which can still belong to whoever used this browser before. A bad token never
+    falls back to that session.
+    """
     cleanup_old_requests()
 
     try:
-        if current_user.is_authenticated:
-            return current_user
-
-        auth_header = request.headers.get('Authorization')
-        if auth_header and auth_header.startswith('Bearer '):
-            token = auth_header.replace('Bearer ', '')
-            try:
-                decoded_token = FirebaseService.verify_token(token)
-                if not decoded_token:
-                    return None
-                uid = decoded_token.get('uid')
-                if not uid:
-                    return None
-                return FirebaseUser({
-                    'uid': uid,
-                    'name': decoded_token.get('name', 'User'),
-                    'email': decoded_token.get('email', ''),
-                    'id': uid,
-                })
-            except Exception as e:
-                logger.error("Token authentication failed: %s", e)
+        auth_header = request.headers.get('Authorization') or ''
+        if auth_header.startswith('Bearer '):
+            decoded_token = FirebaseService.verify_token(auth_header[len('Bearer '):])
+            uid = decoded_token.get('uid') if decoded_token else None
+            if not uid:
                 return None
+            return FirebaseUser({
+                'uid': uid,
+                'name': decoded_token.get('name', 'User'),
+                'email': decoded_token.get('email', ''),
+                'id': uid,
+            })
 
-        return None
+        return current_user if current_user.is_authenticated else None
     except Exception as e:
         logger.error("Authentication error: %s", e)
         return None

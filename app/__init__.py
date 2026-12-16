@@ -144,7 +144,7 @@ def create_app():
     from app.routes.stock_data import stock_data_bp
     from app.routes.market import market_bp
     from app.routes.news_social import news_social_bp
-    from app.routes.chat import chat_bp, register_chat_socketio_events
+    from app.routes.chat import chat_bp
     from app.routes.alerts_routes import alerts_bp
     from app.routes.map_companies import map_companies_bp
     from app.routes.youtube import youtube_bp
@@ -174,7 +174,6 @@ def create_app():
     from app.socketio_events import register_socketio_events
 
     register_socketio_events()
-    register_chat_socketio_events()
     _maybe_start_background_workers()
 
     # -------------------------------------------------------------------

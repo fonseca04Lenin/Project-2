@@ -8,9 +8,10 @@ from collections import defaultdict
 from datetime import datetime
 
 from flask import request
-from flask_socketio import emit, join_room
+from flask_socketio import emit, join_room, leave_room
 
 from app.extensions import socketio
+from app.services.firebase_service import FirebaseService
 from app.services.stock import Stock
 from app.services.services import (
     connected_users, connection_timestamps, active_stocks, active_stocks_timestamps,
@@ -179,6 +180,55 @@ class FinnhubPriceFeed:
 finnhub_feed = FinnhubPriceFeed()
 
 
+# sid -> Firebase UID proven by an ID token. The user_id a client sends is never trusted.
+_socket_users = {}
+
+
+def _forget_socket_user(sid):
+    """Drop a connection's identity; release the user's state once no connection is left."""
+    user_id = _socket_users.pop(sid, None)
+    connected_users.pop(sid, None)
+    if not user_id or user_id in _socket_users.values():
+        return
+
+    active_stocks.pop(user_id, None)
+    active_stocks_timestamps.pop(user_id, None)
+    with symbol_to_users_lock:
+        orphaned = []
+        for symbol, users in symbol_to_users.items():
+            users.pop(user_id, None)
+            if not users:
+                orphaned.append(symbol)
+        for symbol in orphaned:
+            del symbol_to_users[symbol]
+            finnhub_feed.unsubscribe_symbol(symbol)
+
+
+def _socket_user(data):
+    """Return the verified UID for this connection, or None.
+
+    A join event carries a Firebase ID token; later events on the same connection
+    reuse the identity it proved.
+    """
+    token = data.get('token') if isinstance(data, dict) else None
+    if not token:
+        return _socket_users.get(request.sid)
+
+    decoded = FirebaseService.verify_token(token)
+    user_id = decoded.get('uid') if decoded else None
+    previous = _socket_users.get(request.sid)
+    if previous and previous != user_id:
+        leave_room(f"user_{previous}")
+        leave_room(f"watchlist_{previous}")
+        _forget_socket_user(request.sid)
+    if not user_id:
+        logger.warning("Rejected socket event with an invalid token")
+        return None
+    _socket_users[request.sid] = user_id
+    connected_users[request.sid] = user_id
+    return user_id
+
+
 def register_socketio_events():
     """Register all SocketIO event handlers"""
 
@@ -196,40 +246,17 @@ def register_socketio_events():
     @socketio.on('disconnect')
     def handle_disconnect():
         logger.info("Client disconnected: %s", request.sid)
-        user_id = connected_users.get(request.sid)
-
-        if request.sid in connected_users:
-            del connected_users[request.sid]
-        if request.sid in connection_timestamps:
-            del connection_timestamps[request.sid]
-
-        if user_id:
-            if user_id in active_stocks:
-                del active_stocks[user_id]
-            if user_id in active_stocks_timestamps:
-                del active_stocks_timestamps[user_id]
-            logger.info("Cleaned up active stocks for user %s", user_id)
-
-            # Remove user from symbol→users index; unsubscribe orphaned symbols
-            with symbol_to_users_lock:
-                orphaned = []
-                for symbol, users in symbol_to_users.items():
-                    users.pop(user_id, None)
-                    if not users:
-                        orphaned.append(symbol)
-                for symbol in orphaned:
-                    del symbol_to_users[symbol]
-                    finnhub_feed.unsubscribe_symbol(symbol)
+        connection_timestamps.pop(request.sid, None)
+        _forget_socket_user(request.sid)
 
     @socketio.on('join_user_room')
     def handle_join_user_room(data):
         """Join user to their personal room for private updates"""
         try:
-            user_id = data.get('user_id')
+            user_id = _socket_user(data)
             if user_id:
                 join_room(f"user_{user_id}")
-                connected_users[request.sid] = user_id
-                logger.info("User %s joined room: user_%s", user_id, user_id)
+                logger.info("User %s joined their room", user_id)
         except Exception as e:
             logger.error("Error joining user room: %s", e)
 
@@ -237,7 +264,7 @@ def register_socketio_events():
     def handle_join_watchlist_updates(data):
         """Join user to watchlist updates room and subscribe symbols to Finnhub feed."""
         try:
-            user_id = data.get('user_id')
+            user_id = _socket_user(data)
             if not user_id:
                 return
             join_room(f"watchlist_{user_id}")
@@ -287,7 +314,7 @@ def register_socketio_events():
         """Track which stock a user is actively viewing for priority updates"""
         from app.utils.validation import sanitize_stock_symbol, validate_stock_symbol
         try:
-            user_id = data.get('user_id')
+            user_id = _socket_user(data)
             symbol = sanitize_stock_symbol(data.get('symbol', ''))
 
             if user_id and symbol and validate_stock_symbol(symbol):
@@ -304,7 +331,7 @@ def register_socketio_events():
         """Stop tracking a stock when user stops viewing it"""
         from app.utils.validation import sanitize_stock_symbol, validate_stock_symbol
         try:
-            user_id = data.get('user_id')
+            user_id = _socket_user(data)
             symbol = sanitize_stock_symbol(data.get('symbol', ''))
 
             if user_id and symbol and validate_stock_symbol(symbol):
@@ -318,11 +345,11 @@ def register_socketio_events():
     def handle_track_search_stock(data):
         """Track stocks being searched for priority updates"""
         try:
-            user_id = data.get('user_id')
+            user_id = _socket_user(data)
             symbols = data.get('symbols', [])
 
             if user_id and symbols:
-                for symbol in symbols:
+                for symbol in symbols[:20]:
                     symbol = symbol.upper()
                     active_stocks[user_id].add(symbol)
                     active_stocks_timestamps[user_id][symbol] = time.time()

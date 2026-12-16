@@ -7,7 +7,7 @@ import { useAuth } from './auth';
 import { events, EVT } from './events';
 import { notify } from './notifications';
 import { usePrefs } from './prefs';
-import { getSocket, joinUserRoom, joinWatchlistUpdates, onWatchlistUpdated } from './socket';
+import { disconnectSocket, getSocket, joinUserRoom, joinWatchlistUpdates, onWatchlistUpdated } from './socket';
 import type { StockItem } from '../types/models';
 
 export interface WatchItem extends StockItem {
@@ -97,7 +97,15 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
     useEffect(() => {
         if (!currentUser) return;
         const sock = getSocket();
-        const join = () => { joinUserRoom(currentUser.uid); joinWatchlistUpdates(currentUser.uid); };
+        let live = true;
+        const join = async () => {
+            try {
+                const token = await currentUser.getIdToken();
+                if (!live) return;
+                joinUserRoom(token);
+                joinWatchlistUpdates(token);
+            } catch (e) { console.warn('live prices unavailable', e); }
+        };
         sock.on('connect', join);
         if (sock.connected) join();
         const off = onWatchlistUpdated((payload) => {
@@ -120,7 +128,7 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
                 return prev.map((s) => map.get(s.symbol) || s);
             });
         });
-        return () => { sock.off('connect', join); off(); };
+        return () => { live = false; sock.off('connect', join); off(); disconnectSocket(); };
     }, [currentUser]);
 
     const add = useCallback(async (symbol: string, category?: string) => {

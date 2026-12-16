@@ -17,12 +17,19 @@ export function getSocket(): Socket {
     return socket;
 }
 
-export function joinUserRoom(user_id: string): void {
-    getSocket().emit('join_user_room', { user_id });
+/** Drops the connection so the next user on this browser starts a fresh one. */
+export function disconnectSocket(): void {
+    socket?.disconnect();
+    socket = null;
 }
 
-export function joinWatchlistUpdates(user_id: string): void {
-    getSocket().emit('join_watchlist_updates', { user_id });
+// The server identifies the user from the Firebase ID token, never from an id we send.
+export function joinUserRoom(token: string): void {
+    getSocket().emit('join_user_room', { token });
+}
+
+export function joinWatchlistUpdates(token: string): void {
+    getSocket().emit('join_watchlist_updates', { token });
 }
 
 export function joinMarketUpdates(): void {
@@ -33,20 +40,16 @@ export function joinNewsUpdates(): void {
     getSocket().emit('join_news_updates');
 }
 
-export function trackStockView(user_id: string, symbol: string): void {
-    getSocket().emit('track_stock_view', { user_id, symbol });
+export function trackStockView(symbol: string): void {
+    getSocket().emit('track_stock_view', { symbol });
 }
 
-export function untrackStockView(user_id: string, symbol: string): void {
-    getSocket().emit('untrack_stock_view', { user_id, symbol });
+export function untrackStockView(symbol: string): void {
+    getSocket().emit('untrack_stock_view', { symbol });
 }
 
-export function trackSearchStock(user_id: string, symbols: string[]): void {
-    getSocket().emit('track_search_stock', { user_id, symbols });
-}
-
-export function sendChatMessage(user_id: string, message: string): void {
-    getSocket().emit('chat_message', { user_id, message });
+export function trackSearchStock(symbols: string[]): void {
+    getSocket().emit('track_search_stock', { symbols });
 }
 
 // Server → Client helpers
@@ -64,12 +67,6 @@ export interface WatchlistUpdatePayload {
     timestamp: string;
 }
 
-export interface ChatResponsePayload {
-    success: boolean;
-    response: string;
-    timestamp: string;
-}
-
 export function onWatchlistUpdated(cb: (p: WatchlistUpdatePayload) => void): () => void {
     const s = getSocket();
     s.on('watchlist_updated', cb);
@@ -80,16 +77,4 @@ export function onMarketStatusUpdated(cb: (p: any) => void): () => void {
     const s = getSocket();
     s.on('market_status_updated', cb);
     return () => s.off('market_status_updated', cb);
-}
-
-export function onChatResponse(cb: (p: ChatResponsePayload) => void): () => void {
-    const s = getSocket();
-    s.on('chat_response', cb);
-    return () => s.off('chat_response', cb);
-}
-
-export function onChatError(cb: (p: { error: string; response?: string }) => void): () => void {
-    const s = getSocket();
-    s.on('chat_error', cb);
-    return () => s.off('chat_error', cb);
 }

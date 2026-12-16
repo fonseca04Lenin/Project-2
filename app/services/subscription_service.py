@@ -267,22 +267,47 @@ def _stripe():
     return stripe
 
 
+# Subscriptions Stripe is still billing (or trying to). A customer may only have one.
+LIVE_STATUSES = {'active', 'trialing', 'past_due', 'unpaid', 'paused'}
+
+
 def create_checkout_session(user_id: str, user_email: str, price_id: str,
                             success_url: str, cancel_url: str) -> str:
-    """Creates a Stripe Checkout session and returns the hosted URL."""
-    stripe = _stripe()
-    sub = get_user_subscription(user_id)
-    customer_id = sub.get('stripe_customer_id')
+    """
+    Returns a hosted Stripe URL for getting onto `price_id`.
 
-    if not customer_id:
+    New subscribers get a Checkout page. Anyone who already has a live subscription
+    is sent to change that one, because Checkout would start a second and bill both.
+    """
+    stripe = _stripe()
+
+    # Read directly rather than via get_user_subscription(), which hides database
+    # errors: a missed customer ID here would mean a duplicate customer and subscription.
+    user_ref = _get_db().collection('users').document(user_id)
+    doc = user_ref.get()
+    customer_id = ((doc.to_dict() or {}) if doc.exists else {}).get('stripe_customer_id')
+
+    previous = []
+    if customer_id:
+        previous = stripe.Subscription.list(customer=customer_id, status='all', limit=100)['data']
+        live = [sub for sub in previous if sub['status'] in LIVE_STATUSES]
+        if live:
+            return _plan_change_url(stripe, customer_id, live, price_id, success_url)
+
+        # A checkout left open in another tab could still be completed alongside this one
+        for old in stripe.checkout.Session.list(customer=customer_id, status='open', limit=100)['data']:
+            stripe.checkout.Session.expire(old['id'])
+    else:
         customer = stripe.Customer.create(
             email=user_email,
             metadata={'firebase_uid': user_id}
         )
         customer_id = customer.id
-        _get_db().collection('users').document(user_id).set(
-            {'stripe_customer_id': customer_id}, merge=True
-        )
+        user_ref.set({'stripe_customer_id': customer_id}, merge=True)
+
+    subscription_data = {'metadata': {'firebase_uid': user_id}}
+    if not previous:
+        subscription_data['trial_period_days'] = 7  # one trial per customer
 
     session = stripe.checkout.Session.create(
         customer=customer_id,
@@ -290,15 +315,33 @@ def create_checkout_session(user_id: str, user_email: str, price_id: str,
         line_items=[{'price': price_id, 'quantity': 1}],
         mode='subscription',
         allow_promotion_codes=True,
-        subscription_data={
-            'trial_period_days': 7,
-            'metadata': {'firebase_uid': user_id},
-        },
+        subscription_data=subscription_data,
         success_url=success_url,
         cancel_url=cancel_url,
         metadata={'firebase_uid': user_id},
     )
     return session.url
+
+
+def _plan_change_url(stripe, customer_id: str, live: list, price_id: str, return_url: str) -> str:
+    """Stripe page where the customer confirms switching their existing subscription."""
+    params = {'customer': customer_id, 'return_url': return_url}
+    sub = live[0]
+    item = sub['items']['data'][0]
+    # With several live subscriptions or an unpaid one, show the full portal to sort it out first
+    if len(live) == 1 and sub['status'] in ACTIVE_STATUSES and item['price']['id'] != price_id:
+        try:
+            return stripe.billing_portal.Session.create(**params, flow_data={
+                'type': 'subscription_update_confirm',
+                'subscription_update_confirm': {
+                    'subscription': sub['id'],
+                    'items': [{'id': item['id'], 'price': price_id, 'quantity': 1}],
+                },
+            }).url
+        except Exception as e:
+            logger.error("Plan change page unavailable (is switching plans enabled in the "
+                         "Stripe customer portal?): %s", e)
+    return stripe.billing_portal.Session.create(**params).url
 
 
 def create_portal_session(user_id: str, return_url: str) -> str:
@@ -375,7 +418,19 @@ def _sync_subscription(subscription) -> None:
         pass
 
     tier = _price_to_tier(price_id)
-    _get_db().collection('users').document(firebase_uid).set({
+    user_ref = _get_db().collection('users').document(firebase_uid)
+
+    # An old subscription ending must not remove access paid for by a newer one
+    if status not in ACTIVE_STATUSES:
+        doc = user_ref.get()
+        current = (doc.to_dict() or {}) if doc.exists else {}
+        current_id = current.get('stripe_subscription_id')
+        if (current_id and current_id != subscription.get('id')
+                and current.get('subscription_status') in ACTIVE_STATUSES):
+            logger.info("Ignoring %s for old subscription %s of uid=%s", status, subscription.get('id'), firebase_uid)
+            return
+
+    user_ref.set({
         'subscription_tier': tier,
         'subscription_status': status,
         'stripe_subscription_id': subscription.get('id'),

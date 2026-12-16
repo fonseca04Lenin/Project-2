@@ -385,8 +385,8 @@ export default function StockDetailsPage() {
 
     useEffect(() => {
         if (!currentUser || !symbol) return;
-        trackStockView(currentUser.uid, symbol);
-        return () => untrackStockView(currentUser.uid, symbol);
+        trackStockView(symbol);
+        return () => untrackStockView(symbol);
     }, [symbol, currentUser]);
 
     useEffect(() => {

@@ -3,9 +3,7 @@ import json
 from datetime import datetime, timezone, timedelta
 
 from flask import Blueprint, request, jsonify, Response, stream_with_context
-from flask_socketio import emit
 
-from app.extensions import socketio
 from app.services.firebase_service import get_firestore_client
 from app.services.services import authenticate_request, yahoo_finance_api, news_api
 from app.services.cache_service import cache_get, cache_set
@@ -582,40 +580,3 @@ Instructions:
             'symbol': symbol,
             'ai_insight': 'Unable to generate insight at this time.'
         }), 200
-
-
-def register_chat_socketio_events():
-    """Register chat-related SocketIO events"""
-    @socketio.on('chat_message')
-    def handle_chat_message(data):
-        """Handle real-time chat messages via WebSocket"""
-        try:
-            user_id = data.get('user_id')
-            message = data.get('message')
-
-            if not user_id or not message:
-                emit('chat_error', {'error': 'Invalid message data'})
-                return
-
-            from app.services.chat_service import chat_service
-
-            result = chat_service.process_message(user_id, message)
-
-            if result['success']:
-                emit('chat_response', {
-                    'success': True,
-                    'response': result['response'],
-                    'timestamp': result['timestamp']
-                })
-            else:
-                emit('chat_error', {
-                    'error': result.get('error', 'Unknown error'),
-                    'response': result.get('response', 'I encountered an error. Please try again.')
-                })
-
-        except Exception as e:
-            logger.error("WebSocket chat error: %s", e)
-            emit('chat_error', {
-                'error': 'Internal server error',
-                'response': 'I\'m sorry, I encountered an error. Please try again.'
-            })

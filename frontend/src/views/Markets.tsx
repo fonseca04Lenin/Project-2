@@ -237,10 +237,11 @@ function HotTab() {
         <div className="two">
             <div>
                 <div className="sh"><h2>This week’s market</h2><span className="sage">Sage</span><div className="r"><button className="link" onClick={() => load(true)} disabled={busy}>{busy ? 'Refreshing…' : 'Refresh'}</button></div></div>
-                <div className="brief"><Prose text={String(d.analysis || '').replace(/\bundefined\b/gi, '')} symbols={symbols} /></div>
+                <div className="brief">{d.analysis ? <Prose text={String(d.analysis).replace(/\bundefined\b/gi, '')} symbols={symbols} /> : <p className="muted">The market read is unavailable right now.</p>}</div>
             </div>
             <div>
                 <div className="sh"><h2>Biggest moves</h2><span className="r faint m xs">Last 5 days</span></div>
+                {!movers.length && <p className="empty">Movers are unavailable right now.</p>}
                 {movers.map((m) => (
                     <button key={m.symbol} className="mover" onClick={() => navigate(`/stock/${m.symbol}`)}>
                         <span><span className="sym">{m.symbol}</span> <span className="faint small">{m.sector}</span></span>

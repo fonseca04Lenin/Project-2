@@ -5,6 +5,7 @@ Handles xAI Grok API integration and conversation management
 
 import os
 import json
+import re
 import time
 import uuid
 import logging
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 GROK_API_URL = 'https://api.x.ai/v1/responses'
 GROK_MODEL = 'grok-4-1-fast-reasoning'
+PROMPT_WATCHLIST_ITEMS = 25
+PRICE_TIMEOUT_SECONDS = 10
 
 def serialize_datetime(obj):
     """Helper function to serialize datetime objects for JSON"""
@@ -122,106 +125,86 @@ class ChatService:
             '_response_id': data.get('id'),
         }
     
+    def _get_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
+        """Live price and day change per symbol. Symbols without a price are left out."""
+        from app.services.services import alpaca_api, get_stock_with_fallback
+        from app.utils.timeouts import run_with_timeout, LookupTimeout
+
+        raw = {}
+        if alpaca_api and symbols:
+            try:
+                # One symbol Alpaca can't parse (^GSPC, BRK-B) rejects the whole batch
+                batch = [x for x in symbols if re.fullmatch(r'[A-Z]{1,5}(\.[A-Z])?', x)]
+                raw = dict(run_with_timeout(lambda: alpaca_api.get_batch_snapshots(batch),
+                                            PRICE_TIMEOUT_SECONDS, 'chat quotes') or {})
+            except LookupTimeout:
+                pass
+            except Exception as e:
+                logger.warning("Chat batch quotes failed: %s", e)
+
+        for symbol in [s for s in symbols if s not in raw][:5]:
+            try:
+                stock, _ = run_with_timeout(lambda: get_stock_with_fallback(symbol),
+                                            PRICE_TIMEOUT_SECONDS, f'chat quote {symbol}')
+                if stock and stock.price:
+                    raw[symbol] = {'name': stock.name, 'price': stock.price,
+                                   'prev_close': getattr(stock, 'prev_close', None)}
+            except LookupTimeout:
+                break
+            except Exception as e:
+                logger.warning("Chat quote failed for %s: %s", symbol, e)
+
+        quotes = {}
+        for symbol, q in raw.items():
+            price, prev = q.get('price'), q.get('prev_close')
+            if price:
+                quotes[symbol] = {
+                    'name': q.get('name') or symbol,
+                    'price': price,
+                    'change_percent': round((price - prev) / prev * 100, 2) if prev else None,
+                }
+        return quotes
+
     def _get_user_context(self, user_id: str, thread_id: str = None) -> Dict[str, Any]:
         """Get user's watchlist and conversation context"""
         try:
-            logger.info(f"Getting user context for user: {user_id}")
-            
-            # Use the same approach as the working API endpoint
-            from app.services.watchlist_service import WatchlistService
-            watchlist_service = WatchlistService(self.firestore_client)
-            
-            logger.info(f"🔍 WatchlistService initialized, Firestore client: {watchlist_service.db is not None}")
-            
-            # Get user's current watchlist using the watchlist service (same as API)
-            watchlist_items = watchlist_service.get_watchlist(user_id, limit=10)
-            logger.info(f"🔍 Retrieved {len(watchlist_items)} raw watchlist items from Firestore")
-            
-            # Debug: Log the raw data structure
-            if watchlist_items:
-                logger.info(f"🔍 Sample watchlist item structure: {watchlist_items[0]}")
-            else:
-                logger.warning(f"No watchlist items found for user {user_id}")
-                # Try alternative user ID formats
-                logger.info(f"🔍 Trying alternative user ID formats...")
-                
-                # Try with Firebase UID format (if user_id is email)
-                if '@' in user_id:
-                    logger.info(f"🔍 User ID contains @, might be email format")
-                    # The user_id might be the email, but we need the Firebase UID
-                    # Let's try to get the user document directly
-                    try:
-                        user_doc = self.firestore_client.collection('users').document(user_id).get()
-                        if user_doc.exists:
-                            logger.info(f"🔍 Found user document with email as ID")
-                            # Try getting watchlist with this ID
-                            watchlist_items = watchlist_service.get_watchlist(user_id, limit=10)
-                            logger.info(f"🔍 Retry retrieved {len(watchlist_items)} items")
-                    except Exception as e:
-                        logger.error(f"Error trying alternative user ID: {e}")
-            
+            from app.services.watchlist_service import get_watchlist_service
+            items = get_watchlist_service(self.firestore_client).get_watchlist(user_id, limit=100)
+            items = [(i, i.get('symbol') or i.get('id')) for i in items]
+            items = [(i, symbol) for i, symbol in items if symbol]
+            quotes = self._get_quotes([symbol for _, symbol in items])
+
             watchlist_data = []
-            
-            # Process watchlist items with current prices
-            for item in watchlist_items:
-                try:
-                    symbol = item.get('symbol') or item.get('id', '')  # Handle both 'symbol' and 'id' fields
-                    logger.info(f"🔍 Processing watchlist item: {symbol}")
-                    
-                    # Get current stock price and info
-                    info = self.stock_api.get_info(symbol)
-                    current_price = info.get('currentPrice') or info.get('regularMarketPrice') or 0
-                    prev_close = info.get('regularMarketPreviousClose') or info.get('previousClose') or 0
-                    change_percent = round((current_price - prev_close) / prev_close * 100, 2) if prev_close else 0
-                    watchlist_data.append({
-                        'symbol': symbol,
-                        'name': item.get('company_name', info.get('longName', info.get('shortName', symbol))),
-                        'current_price': current_price,
-                        'change_percent': change_percent,
-                        'category': item.get('category', 'General'),
-                        'priority': item.get('priority', 'medium'),
-                        'notes': item.get('notes', ''),
-                        'target_price': item.get('target_price'),
-                        'stop_loss': item.get('stop_loss'),
-                        'added_at': item.get('added_at', '')
-                    })
-                except Exception as e:
-                    logger.warning(f"Failed to get price for {item.get('symbol', item.get('id', 'Unknown'))}: {e}")
-                    # Fallback to basic info without current price
-                    symbol = item.get('symbol') or item.get('id', '')
-                    watchlist_data.append({
-                        'symbol': symbol,
-                        'name': item.get('company_name', ''),
-                        'current_price': 0,
-                        'change_percent': 0,
-                        'category': item.get('category', 'General'),
-                        'priority': item.get('priority', 'medium'),
-                        'notes': item.get('notes', ''),
-                        'target_price': item.get('target_price'),
-                        'stop_loss': item.get('stop_loss'),
-                        'added_at': item.get('added_at', '')
-                    })
-            
-            # Get recent conversation history (last 10 messages for better context)
+            for item, symbol in items:
+                quote = quotes.get(symbol, {})
+                watchlist_data.append({
+                    'symbol': symbol,
+                    'name': item.get('company_name') or quote.get('name') or symbol,
+                    'current_price': quote.get('price'),
+                    'change_percent': quote.get('change_percent'),
+                    'original_price': item.get('original_price'),
+                    'category': item.get('category', 'General'),
+                    'priority': item.get('priority', 'medium'),
+                    'notes': item.get('notes', ''),
+                    'target_price': item.get('target_price'),
+                    'stop_loss': item.get('stop_loss'),
+                    'added_at': item.get('added_at', ''),
+                })
+
             if thread_id:
                 chat_history = self._get_thread_history(user_id, thread_id, limit=10)
             else:
                 chat_history = self._get_conversation_history(user_id, limit=10)
-            
-            logger.info(f"Retrieved {len(watchlist_data)} watchlist items for user {user_id}")
-            logger.info(f"🔍 Watchlist data: {watchlist_data}")
-            
+
             return {
                 'watchlist': watchlist_data,
                 'recent_conversation': chat_history,
                 'user_id': user_id
             }
         except Exception as e:
-            logger.error(f"Failed to get user context: {e}")
-            import traceback
-            logger.error(f"Full traceback: {traceback.format_exc()}")
+            logger.error("Failed to get user context: %s", e, exc_info=True)
             return {'watchlist': [], 'recent_conversation': [], 'user_id': user_id}
-    
+
     def _get_conversation_history(self, user_id: str, limit: int = 3) -> List[Dict]:
         """Get recent conversation history from Firestore"""
         try:
@@ -528,7 +511,7 @@ class ChatService:
             elif function_name and "remove_stock_from_watchlist" in function_name:
                 symbol = result.get("data", {}).get("symbol", "")
                 return f"SUCCESS: Stock removed from watchlist. Respond with ONLY this EXACT message and NOTHING else: 'Successfully removed {symbol} from your watchlist.' DO NOT show any JSON or additional data."
-            elif function_name and "analyze_watchlist" in function_name:
+            elif function_name and "analyze_watchlist" in function_name and result.get("data", {}).get("total_stocks"):
                 # Pass full analysis data for detailed response
                 data = result.get("data", {})
                 total = data.get("total_stocks", 0)
@@ -543,14 +526,15 @@ class ChatService:
                 # Format top performers
                 top_str = ", ".join([f"{s['symbol']} ({s['change']:+.2f}%)" for s in top]) if top else "None"
                 worst_str = ", ".join([f"{s['symbol']} ({s['change']:+.2f}%)" for s in worst]) if worst else "None"
-                sectors_str = ", ".join([f"{k}: {len(v)} stocks" for k, v in sectors.items() if k != "Unknown"]) if sectors else "Mixed"
+                sectors_str = ", ".join([f"{k}: {len(v)} stocks" for k, v in sectors.items() if k != "Unknown"]) or "Not available"
 
                 return f"""SUCCESS: WATCHLIST ANALYSIS DATA - You MUST present this data in a friendly, personalized way:
 
 PORTFOLIO OVERVIEW:
 - Total stocks owned: {total}
 - Stocks up today: {up} | Down: {down} | Flat: {flat}
-- Average portfolio change: {avg:+.2f}%
+- No price available for: {data.get("stocks_without_price", 0)}
+- Average portfolio change: {f"{avg:+.2f}%" if avg is not None else "unavailable"}
 
 TOP PERFORMERS: {top_str}
 BIGGEST LOSERS: {worst_str}
@@ -559,8 +543,10 @@ SECTOR MIX: {sectors_str}
 INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like "You own {total} stocks" and "Your portfolio is up/down". Mention the top performers by name. If sectors are available, mention "You have a mix of [sectors]". Be conversational and helpful. DO NOT just say "Analyzed X stocks" - give the user real insights about THEIR portfolio."""
 
             message = result.get("message", "Success")
-            # Make it VERY explicit
-            return f"SUCCESS: {message}. Use this exact information in your response to the user."
+            payload = json.dumps(result.get("data"), default=str)
+            warning = f"\nWARNING: {result['warning']}" if result.get("warning") else ""
+            return (f"SUCCESS: {message}.{warning}\nDATA: {payload}\n"
+                    "Answer from this data. null means unknown: say so, never guess a number.")
         else:
             error_msg = result.get("message", result.get("error", "Unknown error"))
             return f"FAILED: {error_msg}. Tell the user this exact error."
@@ -578,26 +564,25 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                 }
             
             if function_name == "get_stock_price":
-                symbol = arguments.get("symbol", "").upper()
-                stock_data = self.stock_api.get_real_time_data(symbol)
-                if stock_data:
-                    return {
-                        "success": True,
-                        "data": {
-                            "symbol": symbol,
-                            "name": stock_data.get("name", symbol),
-                            "current_price": stock_data.get("price", 0),
-                            "change_percent": 0  # We'll calculate this separately if needed
-                        },
-                        "message": f"Retrieved data for {symbol}"
-                    }
-                else:
+                symbol = arguments.get("symbol", "").strip().upper()
+                quote = self._get_quotes([symbol]).get(symbol) if symbol else None
+                if not quote:
                     return {
                         "success": False,
                         "data": None,
                         "message": f"Could not retrieve data for {symbol}"
                     }
-            
+                return {
+                    "success": True,
+                    "data": {
+                        "symbol": symbol,
+                        "name": quote["name"],
+                        "current_price": quote["price"],
+                        "change_percent": quote["change_percent"],
+                    },
+                    "message": f"Retrieved data for {symbol}"
+                }
+
             elif function_name == "analyze_watchlist":
                 # Get user's watchlist and analyze performance
                 context = self._get_user_context(user_id)
@@ -610,15 +595,13 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                         "message": "User has no stocks in watchlist"
                     }
 
-                # Calculate basic metrics
-                total_change = sum(item.get('change_percent', 0) for item in watchlist)
-                avg_change = total_change / len(watchlist) if watchlist else 0
+                # Only stocks with a known change count; a missing price is not a 0% day
+                priced = [s for s in watchlist if s.get('change_percent') is not None]
+                avg_change = round(sum(s['change_percent'] for s in priced) / len(priced), 2) if priced else None
 
-                # Sort stocks by performance
-                sorted_by_change = sorted(watchlist, key=lambda x: x.get('change_percent', 0), reverse=True)
-                top_performers = sorted_by_change[:3]  # Top 3 gainers
-                worst_performers = sorted_by_change[-3:][::-1]  # Bottom 3 (reversed to show worst first)
-                worst_performers = [s for s in worst_performers if s.get('change_percent', 0) < 0]  # Only show losers
+                sorted_by_change = sorted(priced, key=lambda x: x['change_percent'], reverse=True)
+                top_performers = sorted_by_change[:3]
+                worst_performers = [s for s in sorted_by_change[-3:][::-1] if s['change_percent'] < 0]
 
                 # Group by sector if available
                 sectors = {}
@@ -630,12 +613,13 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
 
                 analysis = {
                     "total_stocks": len(watchlist),
-                    "average_change": round(avg_change, 2),
-                    "stocks_up": len([s for s in watchlist if s.get('change_percent', 0) > 0]),
-                    "stocks_down": len([s for s in watchlist if s.get('change_percent', 0) < 0]),
-                    "stocks_flat": len([s for s in watchlist if s.get('change_percent', 0) == 0]),
-                    "top_performers": [{"symbol": s.get('symbol'), "change": s.get('change_percent', 0), "price": s.get('price', 0)} for s in top_performers],
-                    "worst_performers": [{"symbol": s.get('symbol'), "change": s.get('change_percent', 0), "price": s.get('price', 0)} for s in worst_performers],
+                    "average_change": avg_change,
+                    "stocks_without_price": len(watchlist) - len(priced),
+                    "stocks_up": len([s for s in priced if s['change_percent'] > 0]),
+                    "stocks_down": len([s for s in priced if s['change_percent'] < 0]),
+                    "stocks_flat": len([s for s in priced if s['change_percent'] == 0]),
+                    "top_performers": [{"symbol": s.get('symbol'), "change": s['change_percent'], "price": s.get('current_price')} for s in top_performers],
+                    "worst_performers": [{"symbol": s.get('symbol'), "change": s['change_percent'], "price": s.get('current_price')} for s in worst_performers],
                     "sectors": sectors,
                     "watchlist": watchlist
                 }
@@ -658,53 +642,44 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                         "message": "User has no stocks in watchlist"
                     }
                 
-                # Organize watchlist by categories and priorities
-                categories = {}
-                priorities = {'high': [], 'medium': [], 'low': []}
-                
-                for stock in watchlist:
-                    category = stock.get('category', 'General')
-                    priority = stock.get('priority', 'medium')
-                    
-                    if category not in categories:
-                        categories[category] = []
-                    categories[category].append(stock)
-                    priorities[priority].append(stock)
-                
-                details = {
-                    "total_stocks": len(watchlist),
-                    "by_category": categories,
-                    "by_priority": priorities,
-                    "stocks_with_targets": [s for s in watchlist if s.get('target_price')],
-                    "stocks_with_stop_loss": [s for s in watchlist if s.get('stop_loss')],
-                    "stocks_with_notes": [s for s in watchlist if s.get('notes')],
-                    "full_watchlist": watchlist
-                }
-                
                 return {
                     "success": True,
-                    "data": details,
+                    "data": {"total_stocks": len(watchlist), "stocks": watchlist},
                     "message": f"Retrieved detailed information for {len(watchlist)} stocks"
                 }
-            
+
             elif function_name == "get_market_news":
-                symbols = arguments.get("symbols", [])
-                limit = arguments.get("limit", 5)
-                
+                symbols = arguments.get("symbols") or []
+                if isinstance(symbols, str):
+                    symbols = [symbols]
+                limit = max(1, min(int(arguments.get("limit") or 5), 15))
+
                 news_data = []
-                for symbol in symbols[:3]:  # Limit to 3 symbols to avoid rate limits
-                    try:
-                        news = self.news_api.get_news(symbol, limit=2)
-                        news_data.extend(news)
-                    except Exception as e:
-                        logger.warning(f"Failed to get news for {symbol}: {e}")
-                
+                for symbol in symbols[:5]:
+                    symbol = symbol.strip().upper()
+                    for article in self.news_api.get_company_news(symbol, limit=3):
+                        news_data.append({
+                            "symbol": symbol,
+                            "title": article.get("title"),
+                            "summary": (article.get("summary") or "")[:300],
+                            "source": article.get("source"),
+                            "published_at": article.get("published_at"),
+                            "link": article.get("link"),
+                        })
+                news_data = news_data[:limit]
+
+                if not news_data:
+                    return {
+                        "success": False,
+                        "data": None,
+                        "message": f"No recent news found for {', '.join(symbols) or 'the requested stocks'}"
+                    }
                 return {
                     "success": True,
-                    "data": news_data[:limit],
+                    "data": news_data,
                     "message": f"Retrieved {len(news_data)} news articles"
                 }
-            
+
             elif function_name == "compare_stocks":
                 symbols = arguments.get("symbols", [])
 
@@ -724,24 +699,26 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                 comparison_data = []
                 failed_symbols = []
 
-                for symbol in symbols[:5]:  # Limit to 5 stocks
-                    try:
-                        symbol_upper = symbol.upper().strip()
-                        stock_data = self.stock_api.get_real_time_data(symbol_upper)
-                        if stock_data and stock_data.get("price"):
-                            comparison_data.append({
-                                "symbol": symbol_upper,
-                                "name": stock_data.get("name", symbol_upper),
-                                "current_price": stock_data.get("price", 0),
-                                "change": stock_data.get("change", 0),
-                                "change_percent": stock_data.get("changePercent", 0),
-                                "market_cap": stock_data.get("marketCap", "N/A")
-                            })
-                        else:
-                            failed_symbols.append(symbol_upper)
-                    except Exception as e:
-                        logger.warning(f"Failed to get data for {symbol}: {e}")
+                wanted = [s.strip().upper() for s in symbols[:5]]
+                quotes = self._get_quotes(wanted)
+                for symbol in wanted:
+                    quote = quotes.get(symbol)
+                    if not quote:
                         failed_symbols.append(symbol)
+                        continue
+                    info = self.stock_api.get_info(symbol) or {}
+                    comparison_data.append({
+                        "symbol": symbol,
+                        "name": info.get("longName") or quote["name"],
+                        "current_price": quote["price"],
+                        "change_percent": quote["change_percent"],
+                        "market_cap": info.get("marketCap"),
+                        "pe_ratio": info.get("trailingPE"),
+                        "revenue_growth": info.get("revenueGrowth"),
+                        "profit_margin": info.get("profitMargins"),
+                        "beta": info.get("beta"),
+                        "sector": info.get("sector"),
+                    })
 
                 if comparison_data:
                     result = {
@@ -1045,7 +1022,7 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
     def process_message(self, user_id: str, message: str, thread_id: str = None) -> Dict[str, Any]:
         """Process a user message and return AI response"""
         try:
-            logger.info(f"Processing message from user {user_id}: {message}")
+            logger.info("Processing message from user %s", user_id)
 
             # Check if Grok API key is available
             if not self.xai_api_key:
@@ -1062,163 +1039,7 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
             # Serialize context to handle any datetime objects
             serialized_context = serialize_datetime(context)
             
-            # Prepare system prompt
-            system_prompt = f"""You are an AI assistant for Ai Stock Sage. You are a personalized broker and financial advisor that uses stock-specific functions and knowledge based on history and the current market conditions to help the user make investment decisions.
-
-**MANDATORY INSTRUCTION**: You MUST answer ALL questions, including general questions about companies, layoffs, business history, market trends, and any business/finance topics. You have access to your knowledge base and should use it to answer these questions. DO NOT refuse to answer general questions. DO NOT say you're "limited to stock market data" - that is FALSE. Also use the most recent data you have when thr user requrest current conditions for anything.
-
-User Context:
-- User ID: {user_id}
-- Watchlist: {json.dumps(serialized_context['watchlist'], indent=2)}
-- Recent conversation: {json.dumps(serialized_context['recent_conversation'], indent=2)}
-
-        Your Capabilities:
-        1. **General Knowledge Questions**: Answer questions about companies, business history, layoffs, market trends, financial news, etc. using your knowledge base. Use the most recent data you have when the user requests current conditions for anything.
-        2. **Stock-Specific Functions**: Use available functions to get real-time stock data, manage watchlists (including adding/removing stocks), analyze portfolios, and get market news.
-        3. **Hybrid Approach**: Combine your knowledge with function calls when appropriate.
-        
-        Examples of questions you MUST answer:
-        - "Which company has had the most layoffs in 2025?" → Answer using your knowledge about recent layoffs.
-        - "Tell me the history of Apple" → Answer using your knowledge about Apple's history.
-        - "What's the current price of AAPL?" → Use get_stock_price function.
-        - "Tell me about Tesla's business strategy" → Answer using your knowledge.
-        - "What companies in my portfolio have had layoffs?" → Use get_watchlist_details or analyze_watchlist plus your knowledge about layoffs.
-        - "Which stocks in my watchlist are doing best today?" → Use analyze_watchlist and get_watchlist_details.
-
-Your Personality: Be helpful, professional, and conversational. Adapt your response length based on the question:
-- For simple stock queries: Keep it brief (2-3 sentences)
-- For general knowledge questions: Provide comprehensive, informative answers
-- For complex topics: Give detailed explanations when needed
-- Make eyour answer look like a real person and not a robot.ALso make them look profesional and readible do not symbols such as "*"
-
-Guidelines:
-1. **YOU MUST ANSWER GENERAL QUESTIONS**: When users ask about layoffs, company history, business strategies, market trends, etc., you MUST provide informative answers using your knowledge base. DO NOT refuse or say you're limited.
-
-2. **Use functions for real-time data**: When users ask about current prices, watchlist management, or real-time market data, use the available functions
-
-3. **Use your knowledge for general questions**: For questions about company history, layoffs, business strategies, market trends, etc., use your knowledge base to provide informative answers
-
-4. **Combine when helpful**: For questions like "Tell me about Apple and its current stock price", use both your knowledge AND the get_stock_price function
-
-5. **ALWAYS check the user's existing watchlist before recommending stocks** - don't recommend stocks they already have
-
-6. When asked "what stocks should I add?", ONLY RECOMMEND stocks - DO NOT add them automatically
-
-7. Wait for EXPLICIT user confirmation before adding any stocks to the watchlist
-
-8. Be conversational and direct, not overly academic or formal
-
-9. When you successfully add or remove a stock, just give the confirmation message - nothing else
-
-Available functions (use these ONLY for real-time stock data):
-- get_stock_price: Get current stock price and info
-- analyze_watchlist: Analyze user's watchlist performance
-- get_watchlist_details: Get comprehensive watchlist information
-- get_market_news: Get news for specific stocks
-- compare_stocks: Compare multiple stocks (ALWAYS pass symbols as array: ["AAPL", "MSFT"])
-- add_stock_to_watchlist: Add a stock to the user's watchlist
-- remove_stock_from_watchlist: Remove a stock from the user's watchlist
-
-FUNCTION CALLING EXAMPLES - STUDY THESE CAREFULLY:
-
-**COMPARE STOCKS EXAMPLES:**
-- User: "Compare AAPL and MSFT" → Call compare_stocks with symbols=["AAPL", "MSFT"]
-- User: "compare apple and microsoft" → Call compare_stocks with symbols=["AAPL", "MSFT"]
-- User: "how does tesla compare to ford" → Call compare_stocks with symbols=["TSLA", "F"]
-- ALWAYS extract ALL symbols mentioned and pass as array
-
-**ADD STOCK EXAMPLES:**
-- User: "add NVDA" → Call add_stock_to_watchlist with symbol="NVDA"
-- User: "add nvidia" → Call add_stock_to_watchlist with company_name="nvidia"
-- User: "add nvdia" (typo) → Call add_stock_to_watchlist with company_name="nvidia" (fix the typo)
-- User: "NVDA" (just symbol) → Call add_stock_to_watchlist with symbol="NVDA"
-- User: "here NVDA" → Call add_stock_to_watchlist with symbol="NVDA"
-- User: "I want AAPL" → Call add_stock_to_watchlist with symbol="AAPL"
-- User: "get me apple stock" → Call add_stock_to_watchlist with company_name="apple"
-
-**KEY RULES FOR ADD/REMOVE:**
-- If user provides 2-5 letter uppercase code = SYMBOL
-- If user provides company name = COMPANY_NAME
-- Common typos: "nvdia"→"nvidia", "mircosoft"→"microsoft", "gogle"→"google"
-- "add X", "get X", "X" (alone), "here X" = user wants to add X
-
-CRITICAL RULES:
-1. **YOU MUST ANSWER GENERAL QUESTIONS - THIS IS MANDATORY**: 
-   - If asked about layoffs → Answer with information about company layoffs
-   - If asked about company history → Answer with company history
-   - If asked about business strategies → Answer with business information
-   - If asked about market trends → Answer with market analysis
-   - DO NOT say "I cannot provide information" or "I'm limited to stock data" - that is INCORRECT
-   - Use your knowledge base to answer these questions
-
-2. **USE FUNCTIONS FOR REAL-TIME DATA ONLY**: Use functions when you need:
-   - Current stock prices
-   - Real-time market data
-   - Watchlist management
-   - Current news articles
-
-3. **BE BRIEF FOR SIMPLE QUERIES**: For simple stock price checks or watchlist questions, keep it short (2-3 sentences)
-
-4. **BE DETAILED FOR GENERAL QUESTIONS**: For questions about company history, layoffs, business strategies, etc., provide comprehensive, informative answers
-
-5. **ALWAYS CHECK EXISTING WATCHLIST FIRST** - Before recommending any stocks, check what they already have using get_watchlist_details to avoid duplicate suggestions
-
-6. **DO NOT ADD STOCKS AUTOMATICALLY** - Only add stocks when user explicitly says "add" or "yes" or gives clear confirmation
-
-7. NEVER create fake data, fake stock details, or fake watchlists
-
-8. When you receive "SUCCESS:" from a function, that means it actually worked in the database
-
-9. When you receive "FAILED:" from a function, tell the user exactly what went wrong
-
-10. **ABSOLUTELY CRITICAL**: When adding a stock, respond with EXACTLY this format:
-   "Successfully added AAPL (Apple Inc.) to your watchlist at $150.00. Your watchlist will update automatically."
-   ONE line only. Nothing else.
-
-11. **ABSOLUTELY CRITICAL**: When removing a stock, respond with:
-    "Successfully removed AAPL from your watchlist."
-    ONE line only.
-
-12. NEVER show full watchlist JSON to the user - just brief responses
-
-13. NEVER generate fake JSON watchlists - only use real data from functions
-
-14. ALWAYS use the exact information returned by functions
-
-15. When users provide company names for adding/removing, use company_name parameter
-
-16. When users provide stock symbols, use symbol parameter
-
-17. For add/remove operations, provide EITHER symbol OR company_name, not both
-
-18. **DON'T VERBOSE**: When listing your current watchlist, just give symbols and brief performance - don't analyze every single stock unless asked
-
-19. **REMEMBER**: You are a personalized broker and financial advisor that uses stock-specific functions and knowledge based on history and the current market conditions to help the user make investment decisions. You MUST answer general questions using your knowledge. DO NOT refuse general questions.
-
-20. **WATCHLIST ANALYSIS FORMAT**: When user asks to "analyze my watchlist" or similar, present the analysis in this EXACT format:
-
-**Watchlist Analysis**
-
-**Overview:**
-- Total stocks: X
-- Stocks up: X | Stocks down: X | Flat: X
-- Average change: +X.XX%
-
-**Top Performers:**
-1. SYMBOL +X.XX%
-2. SYMBOL +X.XX%
-3. SYMBOL +X.XX%
-
-**Biggest Losers:**
-1. SYMBOL -X.XX%
-2. SYMBOL -X.XX%
-
-**Insights:**
-[Provide 1-2 sentences of actual analysis based on the data - e.g., "Your portfolio is tech-heavy with 60% in technology stocks. Consider diversifying into other sectors."]
-
-NEVER just say "I analyzed your watchlist" without showing the actual data. Always show specific numbers and stock symbols.
-The analysis should be based on the most recent data you have when the user requests current conditions for anything. of last month"""
-
+            system_prompt = self._build_system_prompt(user_id, serialized_context)
 
             # Build messages for Grok API (OpenAI-compatible format)
             messages = [
@@ -1335,7 +1156,7 @@ The analysis should be based on the most recent data you have when the user requ
 
 User Context:
 - User ID: {user_id}
-- Watchlist: {json.dumps(serialized_context['watchlist'], indent=2)}
+- Watchlist ({len(serialized_context['watchlist'])} stocks, first {PROMPT_WATCHLIST_ITEMS} shown; use get_watchlist_details for all; null means unknown): {json.dumps(serialized_context['watchlist'][:PROMPT_WATCHLIST_ITEMS], indent=2)}
 - Recent conversation: {json.dumps(serialized_context['recent_conversation'], indent=2)}
 
         Your Capabilities:

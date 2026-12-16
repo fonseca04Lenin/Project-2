@@ -126,6 +126,8 @@ def get_real_top_movers():
         top_movers.sort(key=lambda x: abs(x['change']), reverse=True)
         result = top_movers[:5]
 
+        if not result:
+            return []
         result = generate_ai_reasons_for_movers(result)
 
         _market_data_cache['top_movers'] = {'data': result, 'timestamp': datetime.now()}
@@ -135,13 +137,7 @@ def get_real_top_movers():
 
     except Exception as e:
         logger.error("Error fetching top movers: %s", e)
-        return [
-            {'symbol': 'NVDA', 'change': 8.5, 'sector': 'Technology', 'price': 950.00, 'ai_reason': 'Strong AI chip demand and data center growth driving momentum.'},
-            {'symbol': 'TSLA', 'change': 5.2, 'sector': 'Consumer Cyclical', 'price': 250.00, 'ai_reason': 'EV delivery numbers exceeded expectations this quarter.'},
-            {'symbol': 'META', 'change': 4.8, 'sector': 'Technology', 'price': 500.00, 'ai_reason': 'Ad revenue growth and AI investments boosting investor confidence.'},
-            {'symbol': 'AAPL', 'change': -2.1, 'sector': 'Technology', 'price': 180.00, 'ai_reason': 'iPhone sales concerns in China weighing on shares.'},
-            {'symbol': 'GOOGL', 'change': 3.3, 'sector': 'Technology', 'price': 175.00, 'ai_reason': 'Cloud growth and AI search integration driving gains.'}
-        ]
+        return []
 
 
 def get_real_sector_performance():
@@ -186,6 +182,8 @@ def get_real_sector_performance():
 
         sector_performance.sort(key=lambda x: x['change'], reverse=True)
 
+        if not sector_performance:
+            return []
         _market_data_cache['sector_performance'] = {'data': sector_performance, 'timestamp': datetime.now()}
         logger.info("Cached sector performance: %s sectors", len(sector_performance))
 
@@ -193,13 +191,7 @@ def get_real_sector_performance():
 
     except Exception as e:
         logger.error("Error fetching sector performance: %s", e)
-        return [
-            {'name': 'Technology', 'change': 3.5, 'symbol': 'XLK'},
-            {'name': 'Energy', 'change': 2.8, 'symbol': 'XLE'},
-            {'name': 'Healthcare', 'change': 1.5, 'symbol': 'XLV'},
-            {'name': 'Financials', 'change': -0.5, 'symbol': 'XLF'},
-            {'name': 'Consumer Discretionary', 'change': 1.2, 'symbol': 'XLY'}
-        ]
+        return []
 
 
 @market_bp.route('/market-status')
@@ -249,17 +241,14 @@ def get_market_analysis():
 
     market_data = {
         'topMovers': top_movers,
-        'upcomingEvents': [
-            {'title': 'Federal Reserve Meeting', 'date': 'Next Week'},
-            {'title': 'CPI Data Release', 'date': 'Thursday'},
-            {'title': 'Tech Earnings Season', 'date': 'This Week'},
-            {'title': 'Jobs Report', 'date': 'Friday'},
-            {'title': 'GDP Report', 'date': 'Next Month'}
-        ],
+        'upcomingEvents': [],
         'sectorPerformance': sector_performance
     }
 
     try:
+        if not top_movers and not sector_performance:
+            raise RuntimeError("no market data to analyse")
+
         import requests as http_requests
 
         today_str = datetime.now().strftime('%B %d, %Y')
@@ -335,14 +324,8 @@ RULES:
 
     except Exception as e:
         logger.error("Error generating AI market analysis: %s", e)
-        import traceback
-        traceback.print_exc()
-
-        current_date = datetime.now().strftime('%B %d, %Y')
-        fallback_analysis = f"""Markets are showing mixed signals this week as investors digest recent economic data and corporate earnings. Technology stocks continue to drive momentum, while traditional sectors face pressure from interest rate uncertainty. The Federal Reserve's policy stance remains a key focus, with traders closely monitoring inflation indicators and employment data. Geopolitical developments are contributing to volatility, particularly in energy and defense sectors. Consumer spending data suggests resilience despite the higher rate environment, though some analysts express caution about valuations in growth stocks. Looking ahead, watch for upcoming Fed commentary and any surprises in the quarterly earnings reports. Market participants should stay alert to shifts in sector leadership and potential policy changes that could influence near-term direction. As of {current_date}, the overall market sentiment leans cautiously optimistic."""
-
         return jsonify({
-            'analysis': fallback_analysis,
+            'analysis': None,
             'data': market_data,
             'generated_at': datetime.now().isoformat(),
             'fallback': True
@@ -427,9 +410,6 @@ def get_earnings_calendar():
     try:
         earnings_raw = finnhub_api.get_earnings_calendar()
 
-        if not earnings_raw:
-            return jsonify(_get_fallback_earnings())
-
         earnings_data = []
         for item in earnings_raw:
             earnings_data.append({
@@ -446,21 +426,10 @@ def get_earnings_calendar():
 
         earnings_data.sort(key=lambda x: x['earnings_date'])
 
-        return jsonify(earnings_data if earnings_data else _get_fallback_earnings())
+        return jsonify(earnings_data)
     except Exception as e:
         logger.error("Error fetching earnings calendar: %s", e)
-        return jsonify(_get_fallback_earnings())
-
-
-def _get_fallback_earnings():
-    base_date = datetime.now()
-    return [
-        {'symbol': 'AAPL', 'company_name': 'Apple Inc.', 'earnings_date': (base_date + timedelta(days=7)).strftime('%Y-%m-%d'), 'estimate': 2.35},
-        {'symbol': 'MSFT', 'company_name': 'Microsoft Corp.', 'earnings_date': (base_date + timedelta(days=10)).strftime('%Y-%m-%d'), 'estimate': 2.82},
-        {'symbol': 'GOOGL', 'company_name': 'Alphabet Inc.', 'earnings_date': (base_date + timedelta(days=14)).strftime('%Y-%m-%d'), 'estimate': 1.45},
-        {'symbol': 'AMZN', 'company_name': 'Amazon.com Inc.', 'earnings_date': (base_date + timedelta(days=18)).strftime('%Y-%m-%d'), 'estimate': 0.98},
-        {'symbol': 'NVDA', 'company_name': 'NVIDIA Corp.', 'earnings_date': (base_date + timedelta(days=21)).strftime('%Y-%m-%d'), 'estimate': 4.12},
-    ]
+        return jsonify([])
 
 
 @market_bp.route('/market/insider-trading/<symbol>')
@@ -471,13 +440,12 @@ def get_insider_trading(symbol):
 
         transactions_raw = finnhub_api.get_insider_transactions(symbol)
 
-        if not transactions_raw:
-            return jsonify(_get_fallback_insider(symbol))
-
         insider_data = []
         sec_url = 'https://finnhub.io/docs/api/insider-transactions'
         for item in transactions_raw:
-            change = item.get('change', 0)
+            change = item.get('change') or 0
+            if not change:
+                continue  # no shares changed hands, so neither a buy nor a sell
             transaction_type = 'BUY' if change > 0 else 'SELL'
 
             insider_data.append({
@@ -495,19 +463,10 @@ def get_insider_trading(symbol):
 
         insider_data.sort(key=lambda x: x['date'], reverse=True)
 
-        return jsonify(insider_data if insider_data else _get_fallback_insider(symbol))
+        return jsonify(insider_data)
     except Exception as e:
         logger.error("Error fetching insider trading for %s: %s", symbol, e)
-        return jsonify(_get_fallback_insider(symbol))
-
-
-def _get_fallback_insider(symbol):
-    base_date = datetime.now()
-    return [
-        {'filer_name': 'Executive Officer', 'title': 'CEO', 'transaction_type': 'SELL', 'shares': 50000, 'price': 175.50, 'date': (base_date - timedelta(days=3)).strftime('%Y-%m-%d')},
-        {'filer_name': 'Board Member', 'title': 'Director', 'transaction_type': 'BUY', 'shares': 10000, 'price': 172.25, 'date': (base_date - timedelta(days=7)).strftime('%Y-%m-%d')},
-        {'filer_name': 'CFO', 'title': 'Chief Financial Officer', 'transaction_type': 'SELL', 'shares': 25000, 'price': 178.00, 'date': (base_date - timedelta(days=14)).strftime('%Y-%m-%d')},
-    ]
+        return jsonify([])
 
 
 @market_bp.route('/market/analyst-ratings/<symbol>')
@@ -520,7 +479,7 @@ def get_analyst_ratings(symbol):
         price_target_data = finnhub_api.get_price_target(symbol) or {}
 
         if not recommendations:
-            return jsonify(_get_fallback_analyst(symbol))
+            return jsonify(_no_analyst_ratings(symbol))
 
         latest = recommendations[0] if recommendations else {}
 
@@ -571,25 +530,19 @@ def get_analyst_ratings(symbol):
         return jsonify(ratings_data)
     except Exception as e:
         logger.error("Error fetching analyst ratings for %s: %s", symbol, e)
-        return jsonify(_get_fallback_analyst(symbol))
+        return jsonify(_no_analyst_ratings(symbol))
 
 
-def _get_fallback_analyst(symbol):
-    current_date = datetime.now().strftime('%Y-%m-%d')
+def _no_analyst_ratings(symbol):
     return {
         'symbol': symbol,
-        'consensus_rating': 'BUY',
-        'price_target_avg': 185.00,
-        'price_target_high': 210.00,
-        'price_target_low': 160.00,
-        'analysts': [
-            {'firm': '8 Analysts', 'rating': 'STRONG BUY', 'date': current_date, 'price_target': 185.00},
-            {'firm': '12 Analysts', 'rating': 'BUY', 'date': current_date, 'price_target': 185.00},
-            {'firm': '5 Analysts', 'rating': 'HOLD', 'date': current_date, 'price_target': 185.00},
-            {'firm': '2 Analysts', 'rating': 'SELL', 'date': current_date, 'price_target': 185.00},
-        ],
-        'total_analysts': 27,
-        'period': current_date
+        'consensus_rating': None,
+        'price_target_avg': None,
+        'price_target_high': None,
+        'price_target_low': None,
+        'analysts': [],
+        'total_analysts': 0,
+        'period': None,
     }
 
 
@@ -640,9 +593,6 @@ def stock_screener(screener_type):
 
         if screener_type == 'upcoming-earnings':
             earnings_raw = finnhub_api.get_earnings_calendar()
-            if not earnings_raw:
-                earnings_raw = _get_fallback_earnings()
-                return jsonify({'screener': screener_type, 'results': earnings_raw})
             results = []
             for item in (earnings_raw or [])[:20]:
                 results.append({

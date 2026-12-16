@@ -160,7 +160,7 @@ export const stocks = {
 export const market = {
     status: () => request<MarketStatus & { is_open?: boolean }>('/api/market-status', { auth: false }),
     analysis: () =>
-        request<{ analysis: string; data: { topMovers: Mover[]; upcomingEvents: any[]; sectorPerformance: any[] }; generated_at: string; fallback: boolean }>(
+        request<{ analysis: string | null; data: { topMovers: Mover[]; upcomingEvents: any[]; sectorPerformance: any[] }; generated_at: string; fallback: boolean }>(
             '/api/market/analysis',
             { auth: false }
         ),

@@ -100,7 +100,7 @@ def login():
         logger.error("Login error: %s", e)
         return jsonify({'error': 'Login failed. Please try again.'}), 500
 
-@auth.route('/api/auth/logout')
+@auth.route('/api/auth/logout', methods=['GET', 'POST'])
 def logout():
     try:
         logout_user()
