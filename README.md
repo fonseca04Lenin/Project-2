@@ -1,5 +1,8 @@
 # Stock Watchlist App
 
+A website for keeping an eye on stocks. You sign in, build a list of the stocks you care about, and watch their prices update live without refreshing the page. You can set alerts ("tell me when this goes above or below a price"), read market news, and ask an AI assistant questions about a stock. It pulls prices from several data sources at once and switches to a backup if one goes down. I started it in 2024 as a small app and rebuilt it in 2026.
+
+
 A real-time stock tracking application with user authentication, watchlists, and price alerts.
 
 ## Features
