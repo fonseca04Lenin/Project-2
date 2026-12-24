@@ -165,8 +165,8 @@ def save_profile_picture():
     if not user:
         return jsonify({'error': 'Unauthorized'}), 401
     try:
-        data = request.get_json()
-        image_data = data.get('profile_picture') if data else None
+        data = request.get_json(silent=True)
+        image_data = data.get('profile_picture') if isinstance(data, dict) else None
         if not isinstance(image_data, str) or not image_data.startswith('data:image/'):
             return jsonify({'error': 'Invalid image data'}), 400
         if len(image_data) > 700_000:  # ~500KB raw image after base64 overhead

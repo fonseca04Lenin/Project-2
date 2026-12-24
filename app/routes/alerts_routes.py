@@ -4,6 +4,7 @@ from flask import Blueprint, request, jsonify
 
 from app.services.services import authenticate_request
 from app.services.firebase_service import FirebaseService
+from app.utils.validation import ValidationError, normalize_symbol, positive_price
 
 logger = logging.getLogger(__name__)
 
@@ -17,33 +18,37 @@ def get_alerts():
         return jsonify({'error': 'Authentication required'}), 401
 
     symbol = request.args.get('symbol')
+    if symbol:
+        symbol = normalize_symbol(symbol)
+        if not symbol:
+            return jsonify({'error': 'Invalid stock symbol format'}), 400
     alerts = FirebaseService.get_alerts(user.id, symbol)
     return jsonify(alerts)
 
 
 @alerts_bp.route('', methods=['POST'])
 def create_alert():
-    from app.utils.validation import sanitize_stock_symbol, validate_stock_symbol
-
     user = authenticate_request()
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    data = request.get_json()
-    symbol = sanitize_stock_symbol(data.get('symbol', ''))
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Symbol and target price are required'}), 400
     target_price = data.get('target_price')
     alert_type = data.get('alert_type', 'above')
 
-    if not symbol or target_price is None:
+    if not data.get('symbol') or target_price is None:
         return jsonify({'error': 'Symbol and target price are required'}), 400
 
-    if not validate_stock_symbol(symbol):
+    symbol = normalize_symbol(data['symbol'])
+    if not symbol:
         return jsonify({'error': 'Invalid stock symbol format'}), 400
 
     try:
-        target_price = float(target_price)
-    except ValueError:
-        return jsonify({'error': 'Invalid target price'}), 400
+        target_price = positive_price(target_price, 'Target price')
+    except ValidationError as e:
+        return jsonify({'error': str(e)}), 400
 
     if alert_type not in ['above', 'below']:
         return jsonify({'error': 'Alert type must be either "above" or "below"'}), 400

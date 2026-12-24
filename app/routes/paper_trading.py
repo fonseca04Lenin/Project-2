@@ -16,7 +16,12 @@ from flask import Blueprint, request, jsonify
 
 from app.services.services import authenticate_request, get_stock_with_fallback
 from app.services.firebase_service import get_firestore_client
-from app.services.paper_trading_service import get_paper_trading_service
+from app.services.paper_trading_service import (
+    MAX_PRICE,
+    MAX_QUANTITY,
+    get_paper_trading_service,
+    parse_positive_number,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,16 @@ def _require_auth():
     return user, None
 
 
+def _limit_arg(default: int, maximum: int) -> int:
+    """?limit= clamped to 1..maximum; unparseable values fall back to the default."""
+    limit = request.args.get('limit', default, type=int)
+    return max(1, min(limit, maximum))
+
+
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ''
+
+
 # ------------------------------------------------------------------ #
 # Portfolio summary                                                    #
 # ------------------------------------------------------------------ #
@@ -48,9 +63,9 @@ def get_portfolio():
     try:
         svc = _get_service()
 
-        # Get positions first to know which prices to fetch
+        # Held and pending-order symbols need prices
         positions = svc.get_positions(user.id)
-        symbols = [p['symbol'] for p in positions]
+        symbols = {p['symbol'] for p in positions} | set(svc.get_pending_symbols(user.id))
 
         # Fetch current prices in parallel (one per position)
         price_map = {}
@@ -96,12 +111,12 @@ def place_order():
     if err:
         return err
 
-    data = request.get_json(silent=True) or {}
-    symbol = (data.get('symbol') or '').strip().upper()
-    side = (data.get('side') or '').strip().lower()
-    quantity = data.get('quantity')
-    order_type = (data.get('order_type') or 'market').strip().lower()
-    limit_price = data.get('limit_price')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    symbol = _text(data.get('symbol')).upper()
+    side = _text(data.get('side')).lower()
+    order_type = (_text(data.get('order_type')) or 'market').lower()
 
     if not symbol:
         return jsonify({'error': 'Symbol is required'}), 400
@@ -110,19 +125,14 @@ def place_order():
     if order_type not in ('market', 'limit'):
         return jsonify({'error': 'order_type must be market or limit'}), 400
 
-    try:
-        quantity = float(quantity)
-        if quantity <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
+    quantity = parse_positive_number(data.get('quantity'), MAX_QUANTITY)
+    if quantity is None:
         return jsonify({'error': 'Quantity must be a positive number'}), 400
 
+    limit_price = None
     if order_type == 'limit':
-        try:
-            limit_price = float(limit_price)
-            if limit_price <= 0:
-                raise ValueError
-        except (TypeError, ValueError):
+        limit_price = parse_positive_number(data.get('limit_price'), MAX_PRICE)
+        if limit_price is None:
             return jsonify({'error': 'limit_price must be a positive number for limit orders'}), 400
 
     try:
@@ -162,7 +172,7 @@ def get_orders():
         return err
 
     status = request.args.get('status')
-    limit = min(int(request.args.get('limit', 50)), 200)
+    limit = _limit_arg(50, 200)
 
     try:
         svc = _get_service()
@@ -200,7 +210,7 @@ def get_trades():
     if err:
         return err
 
-    limit = min(int(request.args.get('limit', 50)), 200)
+    limit = _limit_arg(50, 200)
 
     try:
         svc = _get_service()
@@ -236,7 +246,7 @@ def get_history():
     if err:
         return err
 
-    limit = min(int(request.args.get('limit', 100)), 500)
+    limit = _limit_arg(100, 500)
 
     try:
         svc = _get_service()

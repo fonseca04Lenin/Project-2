@@ -3,8 +3,13 @@ Unit tests for subscription_service: tier resolution, chat limits, AI suite gati
 Stripe webhook processing, and price-to-tier mapping.
 """
 import os
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from unittest.mock import patch, MagicMock
+
+from app.services import subscription_service as subs
+from tests.firestore_fake import FakeFirestore, Increment, transactional
 
 
 # ---------------------------------------------------------------------------
@@ -88,60 +93,78 @@ class TestGetUserSubscription:
 
 
 # ---------------------------------------------------------------------------
-# check_and_increment_chat_usage
+# Usage gates
 # ---------------------------------------------------------------------------
 
-class TestCheckAndIncrementChatUsage:
-    def test_free_user_at_daily_limit_is_blocked(self):
-        with patch("app.services.subscription_service.get_user_subscription",
-                   return_value={"tier": "free", "status": "active"}), \
-             patch("app.services.subscription_service.get_daily_chat_usage", return_value=5):
-            from app.services.subscription_service import check_and_increment_chat_usage
-            result = check_and_increment_chat_usage("uid-free")
+@pytest.fixture
+def firestore():
+    db = FakeFirestore(max_attempts=100)
+    with patch("app.services.subscription_service._get_db", return_value=db), \
+         patch("google.cloud.firestore_v1.transactional", transactional), \
+         patch("google.cloud.firestore_v1.Increment", Increment):
+        yield db
 
-        assert result["allowed"] is False
-        assert result["upgrade_required"] is True
-        assert result["limit"] == 5
-        assert result["used"] == 5
 
-    def test_free_user_under_limit_is_allowed(self):
-        mock_db = MagicMock()
-        mock_db.collection.return_value.document.return_value.set.return_value = None
-        daily_doc = MagicMock(exists=True)
-        daily_doc.to_dict.return_value = {}
-        mock_db.collection.return_value.document.return_value.get.return_value = daily_doc
+def _tier(db, uid, tier):
+    db.collection("users").document(uid).set({"subscription_tier": tier, "subscription_status": "active"})
 
-        with patch("app.services.subscription_service.get_user_subscription",
-                   return_value={"tier": "free", "status": "active"}), \
-             patch("app.services.subscription_service.get_daily_chat_usage", return_value=2), \
-             patch("app.services.subscription_service._increment_chat_usage", return_value=3):
-            from app.services.subscription_service import check_and_increment_chat_usage
-            result = check_and_increment_chat_usage("uid-free")
 
-        assert result["allowed"] is True
-        assert result["upgrade_required"] is False
+def _parallel(call, count=30):
+    with ThreadPoolExecutor(count) as pool:
+        return list(pool.map(lambda _: call(), range(count)))
 
-    def test_pro_user_under_50_limit_is_allowed(self):
-        with patch("app.services.subscription_service.get_user_subscription",
-                   return_value={"tier": "pro", "status": "active"}), \
-             patch("app.services.subscription_service.get_daily_chat_usage", return_value=49), \
-             patch("app.services.subscription_service._increment_chat_usage", return_value=50):
-            from app.services.subscription_service import check_and_increment_chat_usage
-            result = check_and_increment_chat_usage("uid-pro")
 
-        assert result["allowed"] is True
-        assert result["limit"] == 50
+GATES = {
+    "daily chat": (lambda: subs.check_and_increment_chat_usage("u"), 5),
+    "hourly": (lambda: subs.check_hourly_rate_limit("u", limit=7), 7),
+    "overview": (lambda: subs.check_and_increment_overview_usage("u"), 5),
+    "analysis": (lambda: subs.check_and_increment_analysis_usage("u"), 1),
+    "ai suite": (lambda: subs.check_ai_suite_access("u", "thesis"), 1),
+}
 
-    def test_elite_user_always_allowed_regardless_of_count(self):
-        with patch("app.services.subscription_service.get_user_subscription",
-                   return_value={"tier": "elite", "status": "active"}), \
-             patch("app.services.subscription_service.get_daily_chat_usage", return_value=9999), \
-             patch("app.services.subscription_service._increment_chat_usage", return_value=10000):
-            from app.services.subscription_service import check_and_increment_chat_usage
-            result = check_and_increment_chat_usage("uid-elite")
 
-        assert result["allowed"] is True
-        assert result["limit"] is None
+@pytest.mark.parametrize("gate, limit", GATES.values(), ids=GATES.keys())
+class TestUsageGates:
+    def test_parallel_requests_cannot_exceed_the_limit(self, firestore, gate, limit):
+        results = _parallel(gate)
+        assert sum(r["allowed"] for r in results) == limit
+        assert not any(r.get("unavailable") for r in results)
+
+    def test_database_error_fails_closed_without_asking_to_upgrade(self, gate, limit):
+        with patch("app.services.subscription_service._get_db", side_effect=RuntimeError("down")):
+            result = gate()
+        assert result["allowed"] is False and result["unavailable"] is True
+        assert not result.get("upgrade_required")
+
+    def test_too_much_contention_never_exceeds_the_limit(self, firestore, gate, limit):
+        firestore.max_attempts = 1
+        results = _parallel(gate)
+        assert 1 <= sum(r["allowed"] for r in results) <= limit
+        assert any(r.get("unavailable") for r in results)
+
+
+class TestUsageByPlan:
+    def test_pro_chat_limit_is_50(self, firestore):
+        _tier(firestore, "u", "pro")
+        results = _parallel(lambda: subs.check_and_increment_chat_usage("u"), 60)
+        assert sum(r["allowed"] for r in results) == 50
+        assert {r["limit"] for r in results} == {50}
+
+    def test_elite_is_counted_but_not_limited(self, firestore):
+        _tier(firestore, "u", "elite")
+        assert all(r["allowed"] for r in _parallel(lambda: subs.check_and_increment_chat_usage("u")))
+        assert subs.get_daily_chat_usage("u") == 30
+
+    def test_elite_chats_even_if_the_counter_fails(self):
+        with patch.object(subs, "get_user_subscription", return_value={"tier": "elite"}), \
+             patch.object(subs, "_get_db", side_effect=RuntimeError("down")):
+            result = subs.check_and_increment_chat_usage("u")
+        assert result["allowed"] is True and result["used"] is None
+
+    def test_free_user_at_the_limit_is_told_to_upgrade(self, firestore):
+        results = [subs.check_and_increment_chat_usage("u") for _ in range(6)]
+        assert [r["used"] for r in results] == [1, 2, 3, 4, 5, 5]
+        assert results[-1]["allowed"] is False and results[-1]["upgrade_required"] is True
 
 
 # ---------------------------------------------------------------------------

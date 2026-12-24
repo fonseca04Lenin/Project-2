@@ -10,6 +10,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import threading
 
+from app.utils.validation import normalize_symbol
+
 logger = logging.getLogger(__name__)
 
 class WatchlistItem:
@@ -318,6 +320,10 @@ class WatchlistService:
                             item_data['symbol'] = doc.id
                             logger.warning(f"Stock missing 'symbol' field, using doc.id: {doc.id}")
                         
+                        # A stored symbol that is not one would break batch price lookups
+                        if not normalize_symbol(item_data.get('symbol')) and normalize_symbol(doc.id):
+                            item_data['symbol'] = normalize_symbol(doc.id)
+
                         watchlist.append(item_data)
                     except Exception as doc_error:
                         logger.warning(f"Error processing document {doc.id}: {doc_error}")
@@ -552,8 +558,7 @@ class WatchlistService:
             logger.error(f"Error migrating watchlist for user {user_id}: {e}")
             return {
                 'success': False,
-                'message': 'Migration failed',
-                'error': str(e)
+                'message': 'Migration failed'
             }
 
     def clear_watchlist(self, user_id: str) -> Dict[str, Any]:

@@ -1,4 +1,6 @@
-// SocketIO client. Lazy singleton — connects on first subscription.
+// SocketIO client. Lazy singleton — connects once a signed-in user asks for it.
+// The server only accepts a connection whose first request (long-polling)
+// carries a Firebase ID token, then upgrades it to a websocket.
 
 import { io, Socket } from 'socket.io-client';
 import { API_BASE_URL } from '../config';
@@ -8,13 +10,32 @@ let socket: Socket | null = null;
 export function getSocket(): Socket {
     if (socket) return socket;
     socket = io(API_BASE_URL, {
-        transports: ['websocket', 'polling'],
+        autoConnect: false,
+        transports: ['polling', 'websocket'],
         withCredentials: true,
         reconnection: true,
         reconnectionDelay: 1200,
-        reconnectionDelayMax: 10_000,
+        reconnectionDelayMax: 30_000,
     });
     return socket;
+}
+
+/** Connects as the signed-in user, fetching the token again for every reconnect. */
+export async function connectSocket(getToken: () => Promise<string>): Promise<void> {
+    const s = getSocket();
+    const authorize = async () => {
+        try {
+            s.io.opts.extraHeaders = { Authorization: `Bearer ${await getToken()}` };
+        } catch (e) {
+            console.warn('live prices unavailable', e);
+        }
+    };
+    // Firebase returns its cached token at once unless it has expired, in which
+    // case this attempt is refused and the next one carries the new token.
+    s.io.on('reconnect_attempt', authorize);
+    await authorize();
+    // The user may have signed out while we were waiting for the token
+    if (s === socket) s.connect();
 }
 
 /** Drops the connection so the next user on this browser starts a fresh one. */

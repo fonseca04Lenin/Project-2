@@ -4,16 +4,35 @@ from datetime import datetime, timezone, timedelta
 
 from flask import Blueprint, request, jsonify, Response, stream_with_context
 
-from app.services.firebase_service import get_firestore_client
 from app.services.services import authenticate_request, yahoo_finance_api, news_api
 from app.services.cache_service import cache_get, cache_set
 from app.services.ai_gateway import generate as ai_generate
+from app.utils.validation import (
+    ValidationError, clean_text, is_valid_thread_id, normalize_symbol,
+    MAX_CHAT_MESSAGE_LENGTH, MAX_THREAD_TITLE_LENGTH,
+)
 
 logger = logging.getLogger(__name__)
 
 chat_bp = Blueprint('chat', __name__, url_prefix='/api')
 
 ANALYSIS_CACHE_TTL = 4 * 60 * 60
+
+
+def _parse_chat_request(data):
+    """Returns (message, thread_id) or raises ValidationError."""
+    if not isinstance(data, dict) or 'message' not in data:
+        raise ValidationError('Message is required')
+    message = clean_text(data['message'], 'Message', MAX_CHAT_MESSAGE_LENGTH, required=True)
+    thread_id = data.get('thread_id') or None
+    if thread_id is not None and not is_valid_thread_id(thread_id):
+        raise ValidationError('Invalid thread ID')
+    return message, thread_id
+
+
+def _limits_unavailable():
+    from app.services.subscription_service import LIMITS_UNAVAILABLE_MESSAGE
+    return jsonify({'success': False, 'error': LIMITS_UNAVAILABLE_MESSAGE}), 503
 
 
 @chat_bp.route('/chat', methods=['POST'])
@@ -24,19 +43,18 @@ def chat_endpoint():
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
 
-        data = request.get_json()
-        if not data or 'message' not in data:
-            return jsonify({'error': 'Message is required'}), 400
-
-        message = data['message'].strip()
-        if not message:
-            return jsonify({'error': 'Message cannot be empty'}), 400
+        try:
+            message, thread_id = _parse_chat_request(request.get_json(silent=True))
+        except ValidationError as e:
+            return jsonify({'error': str(e)}), 400
 
         # --- Subscription gate: daily chat limit ---
         from app.services.subscription_service import (
             check_and_increment_chat_usage, check_hourly_rate_limit
         )
         usage = check_and_increment_chat_usage(user.id)
+        if usage.get('unavailable'):
+            return _limits_unavailable()
         if not usage['allowed']:
             limit = usage['limit']
             tier = usage['tier']
@@ -66,6 +84,8 @@ def chat_endpoint():
 
         # --- Hourly burst limit (60/hr, all tiers) ---
         hourly = check_hourly_rate_limit(user.id, limit=60)
+        if hourly.get('unavailable'):
+            return _limits_unavailable()
         if not hourly['allowed']:
             return jsonify({
                 'success': False,
@@ -76,7 +96,6 @@ def chat_endpoint():
 
         from app.services.chat_service import chat_service
 
-        thread_id = data.get('thread_id')
         result = chat_service.process_message(user.id, message, thread_id=thread_id)
 
         if result['success']:
@@ -124,15 +143,17 @@ def chat_stream():
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
 
-        data = request.get_json(silent=True) or {}
-        message = (data.get('message') or '').strip()
-        if not message:
-            return jsonify({'error': 'Message is required'}), 400
+        try:
+            message, thread_id = _parse_chat_request(request.get_json(silent=True))
+        except ValidationError as e:
+            return jsonify({'error': str(e)}), 400
 
         from app.services.subscription_service import (
             check_and_increment_chat_usage, check_hourly_rate_limit
         )
         usage = check_and_increment_chat_usage(user.id)
+        if usage.get('unavailable'):
+            return _limits_unavailable()
         if not usage['allowed']:
             limit = usage['limit']
             return jsonify({
@@ -145,6 +166,8 @@ def chat_stream():
             }), 429
 
         hourly = check_hourly_rate_limit(user.id, limit=60)
+        if hourly.get('unavailable'):
+            return _limits_unavailable()
         if not hourly['allowed']:
             return jsonify({
                 'success': False,
@@ -154,8 +177,6 @@ def chat_stream():
 
         from app.services.chat_service import chat_service
 
-        thread_id = data.get('thread_id')
-
         def generate():
             try:
                 for chunk in chat_service.process_message_stream(user.id, message, thread_id=thread_id):
@@ -163,7 +184,7 @@ def chat_stream():
                 yield f"data: {json.dumps({'done': True, 'usage': {'used': usage['used'], 'limit': usage['limit'], 'tier': usage['tier']}})}\n\n"
             except Exception as e:
                 logger.error("SSE stream error for user %s: %s", user.id, e)
-                yield f"data: {json.dumps({'error': str(e)[:100]})}\n\n"
+                yield f"data: {json.dumps({'error': 'The reply was interrupted. Please try again.'})}\n\n"
 
         return Response(
             stream_with_context(generate()),
@@ -202,8 +223,12 @@ def create_thread():
         user = authenticate_request()
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
-        data = request.get_json(silent=True) or {}
-        title = data.get('title', 'New Chat')
+        data = request.get_json(silent=True)
+        title = data.get('title') if isinstance(data, dict) else None
+        try:
+            title = clean_text('' if title is None else title, 'Title', MAX_THREAD_TITLE_LENGTH) or 'New Chat'
+        except ValidationError as e:
+            return jsonify({'error': str(e)}), 400
         from app.services.chat_service import chat_service
         thread = chat_service.create_thread(user.id, title=title)
         return jsonify({'success': True, 'thread': thread}), 201
@@ -219,6 +244,8 @@ def delete_thread(thread_id):
         user = authenticate_request()
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
+        if not is_valid_thread_id(thread_id):
+            return jsonify({'error': 'Invalid thread ID'}), 400
         from app.services.chat_service import chat_service
         chat_service.delete_thread(user.id, thread_id)
         return jsonify({'success': True})
@@ -234,10 +261,16 @@ def rename_thread(thread_id):
         user = authenticate_request()
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
-        data = request.get_json(silent=True) or {}
-        title = (data.get('title') or '').strip()
-        if not title:
+        if not is_valid_thread_id(thread_id):
+            return jsonify({'error': 'Invalid thread ID'}), 400
+        data = request.get_json(silent=True)
+        title = data.get('title') if isinstance(data, dict) else None
+        if title is None:
             return jsonify({'error': 'Title is required'}), 400
+        try:
+            title = clean_text(title, 'Title', MAX_THREAD_TITLE_LENGTH, required=True)
+        except ValidationError as e:
+            return jsonify({'error': str(e)}), 400
         from app.services.chat_service import chat_service
         chat_service.rename_thread(user.id, thread_id, title)
         return jsonify({'success': True})
@@ -253,6 +286,8 @@ def get_thread_history(thread_id):
         user = authenticate_request()
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
+        if not is_valid_thread_id(thread_id):
+            return jsonify({'error': 'Invalid thread ID'}), 400
         from app.services.chat_service import chat_service
         history = chat_service._get_thread_history(user.id, thread_id, limit=100)
         return jsonify({'success': True, 'history': history})
@@ -294,9 +329,8 @@ def clear_chat_history():
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
 
-        firestore_client = get_firestore_client()
-        chat_ref = firestore_client.collection('chat_conversations').document(user.id)
-        chat_ref.delete()
+        from app.services.chat_service import chat_service
+        chat_service.clear_history(user.id)
 
         return jsonify({
             'success': True,
@@ -358,9 +392,15 @@ def get_stock_ai_analysis(symbol):
         if not user:
             return jsonify({'error': 'Authentication required'}), 401
 
+        symbol = normalize_symbol(symbol)
+        if not symbol:
+            return jsonify({'success': False, 'error': 'Invalid stock symbol'}), 400
+
         # --- Usage gate: free=1/day, pro/elite=unlimited ---
         from app.services.subscription_service import check_and_increment_analysis_usage
         access = check_and_increment_analysis_usage(user.id)
+        if access.get('unavailable'):
+            return _limits_unavailable()
         if not access['allowed']:
             return jsonify({
                 'error': 'upgrade_required',
@@ -370,7 +410,6 @@ def get_stock_ai_analysis(symbol):
                 'limit': access['limit'],
             }), 403
 
-        symbol = symbol.upper()
         cache_key = f'ai_analysis_{symbol}'
 
         cached = cache_get(cache_key, ANALYSIS_CACHE_TTL)
@@ -424,12 +463,10 @@ def get_stock_ai_analysis(symbol):
 
     except Exception as e:
         logger.error("Error in AI analysis for %s: %s", symbol, e)
-        import traceback
-        traceback.print_exc()
         return jsonify({
             'success': False,
             'symbol': symbol,
-            'error': f'Analysis failed: {str(e)[:100]}'
+            'error': 'Analysis failed. Please try again.'
         }), 500
 
 
@@ -440,8 +477,14 @@ def get_stock_ai_insight(symbol):
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return jsonify({'error': 'Invalid stock symbol'}), 400
+
     from app.services.subscription_service import check_and_increment_overview_usage
     access = check_and_increment_overview_usage(user.id)
+    if access.get('unavailable'):
+        return _limits_unavailable()
     if not access['allowed']:
         return jsonify({
             'error': 'upgrade_required',
@@ -450,8 +493,6 @@ def get_stock_ai_insight(symbol):
             'used': access['used'],
             'limit': access['limit'],
         }), 403
-
-    symbol = symbol.upper()
 
     # Accepted period values
     period_param = request.args.get('period', '1mo').lower()

@@ -16,6 +16,7 @@ except ImportError:
 from flask import request
 from flask_login import current_user
 
+from app.extensions import socketio
 from app.services.stock import Stock, YahooFinanceAPI, NewsAPI, FinnhubAPI, AlpacaAPI, CompanyInfoService, StocktwitsAPI
 from app.services.stock_symbol_index import StockSymbolIndexService
 from app.services.firebase_service import FirebaseService, get_firestore_client, FirebaseUser
@@ -177,14 +178,24 @@ active_stocks_timestamps = defaultdict(dict)
 ACTIVE_STOCK_TIMEOUT = 60
 
 
+def _is_socket_connected(sid):
+    server = socketio.server
+    return bool(server) and server.manager.is_connected(sid, '/')
+
+
 def cleanup_inactive_connections():
     """Clean up inactive WebSocket connections and associated data"""
     current_time = time.time()
     to_remove = []
 
-    for sid, timestamp in connection_timestamps.items():
+    # The timestamp is only refreshed here, so an old one does not mean the
+    # client has gone: keep every connection the server still has open.
+    for sid, timestamp in list(connection_timestamps.items()):
         if current_time - timestamp > CONNECTION_TIMEOUT:
-            to_remove.append(sid)
+            if _is_socket_connected(sid):
+                connection_timestamps[sid] = current_time
+            else:
+                to_remove.append(sid)
 
     for sid in to_remove:
         user_id = connected_users.get(sid)
@@ -192,7 +203,7 @@ def cleanup_inactive_connections():
             del connected_users[sid]
         if sid in connection_timestamps:
             del connection_timestamps[sid]
-        if user_id:
+        if user_id and user_id not in connected_users.values():
             if user_id in active_stocks:
                 del active_stocks[user_id]
             if user_id in active_stocks_timestamps:

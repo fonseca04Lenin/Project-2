@@ -6,13 +6,14 @@ import threading
 import gc
 from collections import defaultdict
 from datetime import datetime
+from urllib.parse import parse_qs
 
 from flask import request
 from flask_socketio import emit, join_room, leave_room
 
 from app.extensions import socketio
 from app.services.firebase_service import FirebaseService
-from app.services.stock import Stock
+from app.services.stock import Stock, is_safe_symbol, redact
 from app.services.services import (
     connected_users, connection_timestamps, active_stocks, active_stocks_timestamps,
     ACTIVE_STOCK_TIMEOUT,
@@ -23,6 +24,138 @@ from app.services.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Connection gate
+# ---------------------------------------------------------------------------
+# Under gunicorn gthread every open websocket, and every waiting long-poll, holds
+# one request thread. The limits below must stay well under --threads
+# (railway.toml / nixpacks.toml) so HTTP requests always have threads left.
+MAX_SOCKETS = int(os.getenv('SOCKET_MAX_CONNECTIONS', '50'))
+MAX_SOCKET_THREADS = int(os.getenv('SOCKET_MAX_THREADS', '60'))
+MAX_SOCKETS_PER_USER = 5
+MAX_SOCKETS_PER_IP = 15
+MAX_TRACKED_SYMBOLS_PER_USER = 50
+
+_UID_KEY = 'stocksage.socket_uid'
+
+
+def _client_ip(environ):
+    """Railway's proxy appends the real client to X-Forwarded-For, so only the
+    right-most entry can be trusted."""
+    forwarded = environ.get('HTTP_X_FORWARDED_FOR', '').split(',')[-1].strip()
+    return forwarded or environ.get('REMOTE_ADDR', '')
+
+
+class SocketGate:
+    """Authenticates and limits Engine.IO requests before they can hold a thread.
+
+    Refusing in the Socket.IO connect handler is too late: by then the transport
+    is open and stays open. So a session is only created by a long-polling
+    handshake (which returns at once) carrying a valid Firebase ID token in the
+    Authorization header. A websocket is only accepted as an upgrade of such a
+    session.
+    """
+
+    def __init__(self, eio):
+        self.eio = eio
+        self._handle_request = eio.handle_request
+        self._on_connect = eio.handlers['connect']
+        self._lock = threading.Lock()
+        self.sessions = {}    # engine.io sid -> (user_id, ip)
+        self._opening = []    # (user_id, ip) for handshakes in progress
+        self.waiting = set()  # (sid, kind) for requests that are holding a thread
+
+    def install(self):
+        self.eio.handle_request = self.handle_request
+        self.eio.handlers['connect'] = self.on_connect
+
+    def on_connect(self, sid, environ):
+        with self._lock:
+            self.sessions[sid] = (environ.get(_UID_KEY), _client_ip(environ))
+        return self._on_connect(sid, environ)
+
+    def handle_request(self, environ, start_response):
+        if environ.get('REQUEST_METHOD') != 'GET':
+            # POST and OPTIONS return at once, and POST needs an existing session
+            return self._handle_request(environ, start_response)
+        query = parse_qs(environ.get('QUERY_STRING', ''))
+        sid = query['sid'][0] if 'sid' in query else None
+        if sid is None:
+            return self._open(query, environ, start_response)
+        return self._wait(sid, environ, start_response)
+
+    def _refuse(self, environ, start_response, status):
+        logger.debug("Refused socket request: %s", status)
+        start_response(status, [('Content-Type', 'text/plain')] + self.eio._cors_headers(environ))
+        return [status.encode('utf-8')]
+
+    def _over_limit(self, user_id, ip):
+        """Return the refusal status if another session is not allowed. Caller holds the lock."""
+        for sid in list(self.sessions):
+            session = self.eio.sockets.get(sid)
+            if session is None or session.closed:
+                del self.sessions[sid]
+        open_now = list(self.sessions.values()) + self._opening
+        if len(open_now) >= MAX_SOCKETS:
+            return '503 Service Unavailable'
+        if sum(1 for _, other in open_now if other == ip) >= MAX_SOCKETS_PER_IP:
+            return '429 Too Many Requests'
+        if user_id and sum(1 for other, _ in open_now if other == user_id) >= MAX_SOCKETS_PER_USER:
+            return '429 Too Many Requests'
+        return None
+
+    def _open(self, query, environ, start_response):
+        if query.get('transport', ['polling'])[0] != 'polling' or 'HTTP_UPGRADE' in environ:
+            return self._refuse(environ, start_response, '400 Bad Request')
+
+        ip = _client_ip(environ)
+        with self._lock:
+            refusal = self._over_limit(None, ip)
+        if refusal:
+            return self._refuse(environ, start_response, refusal)
+
+        header = environ.get('HTTP_AUTHORIZATION', '')
+        decoded = None
+        if header.startswith('Bearer '):
+            decoded = FirebaseService.verify_token(header[len('Bearer '):])
+        user_id = decoded.get('uid') if decoded else None
+        if not user_id:
+            return self._refuse(environ, start_response, '401 Unauthorized')
+
+        entry = (user_id, ip)
+        with self._lock:
+            refusal = self._over_limit(user_id, ip)
+            if not refusal:
+                self._opening.append(entry)
+        if refusal:
+            return self._refuse(environ, start_response, refusal)
+        try:
+            environ[_UID_KEY] = user_id
+            return self._handle_request(environ, start_response)
+        finally:
+            with self._lock:
+                self._opening.remove(entry)
+
+    def _wait(self, sid, environ, start_response):
+        """A long-poll or a websocket upgrade: both keep a thread until they finish."""
+        key = (sid, 'websocket' if 'HTTP_UPGRADE' in environ else 'polling')
+        with self._lock:
+            if sid not in self.sessions:
+                refusal = '400 Bad Request'
+            elif key in self.waiting or len(self.waiting) >= MAX_SOCKET_THREADS:
+                refusal = '503 Service Unavailable'
+            else:
+                refusal = None
+                self.waiting.add(key)
+        if refusal:
+            return self._refuse(environ, start_response, refusal)
+        try:
+            return self._handle_request(environ, start_response)
+        finally:
+            with self._lock:
+                self.waiting.discard(key)
+
 
 # ---------------------------------------------------------------------------
 # Finnhub real-time price feed (WebSocket)
@@ -79,6 +212,7 @@ class FinnhubPriceFeed:
     """Persistent WebSocket client for Finnhub real-time trade data."""
 
     MAX_SYMBOLS = 50  # free tier limit
+    PRICE_MAX_AGE = 60  # seconds a trade price counts as current
 
     def __init__(self):
         self.api_key = os.getenv('FINNHUB_API_KEY', '')
@@ -86,7 +220,7 @@ class FinnhubPriceFeed:
         self.ws = None
         self.connected = False
         self.subscribed = set()
-        self.latest_prices = {}          # symbol -> latest price (used as fallback by poll loop)
+        self.latest_prices = {}          # symbol -> (price, received_at), read by the poll loop
         self._lock = threading.Lock()
 
     def start(self):
@@ -114,8 +248,9 @@ class FinnhubPriceFeed:
                 ws.run_forever(ping_interval=30, ping_timeout=10)
                 backoff = 10  # reset on clean disconnect
             except Exception as e:
-                logger.error("[Finnhub] WS connection error: %s", e)
+                logger.error("[Finnhub] WS connection error: %s", redact(e))
             self.connected = False
+            self.latest_prices.clear()
             logger.info("[Finnhub] Reconnecting in %ss...", backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, 300)  # cap at 5 minutes
@@ -135,19 +270,20 @@ class FinnhubPriceFeed:
             for trade in msg.get('data', []):
                 symbol = trade.get('s')
                 price = trade.get('p')
-                if symbol and price:
-                    self.latest_prices[symbol] = float(price)
+                if symbol and price and symbol in self.subscribed:
+                    self.latest_prices[symbol] = (float(price), time.time())
                     _emit_finnhub_price(symbol, float(price))
         except Exception as e:
             logger.debug("[Finnhub] Message parse error: %s", e)
 
     def _on_error(self, ws, error):
-        logger.warning("[Finnhub] WS error: %s", error)
+        logger.warning("[Finnhub] WS error: %s", redact(error))
         if "429" in str(error):
             logger.warning("[Finnhub] Rate limited — will back off on next reconnect")
 
     def _on_close(self, ws, code, msg):
         self.connected = False
+        self.latest_prices.clear()
         logger.info("[Finnhub] WS closed (code=%s)", code)
 
     def _send(self, ws, payload):
@@ -173,8 +309,17 @@ class FinnhubPriceFeed:
         """Unsubscribe from a symbol."""
         with self._lock:
             self.subscribed.discard(symbol)
+            self.latest_prices.pop(symbol, None)
+            _last_emitted.pop(symbol, None)
             if self.ws and self.connected:
                 self._send(self.ws, {"type": "unsubscribe", "symbol": symbol})
+
+    def fresh_price(self, symbol):
+        """Return (price, received_at) if a trade arrived recently, else None."""
+        entry = self.latest_prices.get(symbol)
+        if not entry or time.time() - entry[1] > self.PRICE_MAX_AGE:
+            return None
+        return entry
 
 
 finnhub_feed = FinnhubPriceFeed()
@@ -229,8 +374,25 @@ def _socket_user(data):
     return user_id
 
 
+def _track_symbol(user_id, symbol):
+    """Mark a symbol as being viewed, up to a per-user limit."""
+    tracked = active_stocks[user_id]
+    if symbol not in tracked and len(tracked) >= MAX_TRACKED_SYMBOLS_PER_USER:
+        return
+    tracked.add(symbol)
+    active_stocks_timestamps[user_id][symbol] = time.time()
+
+
+def _event_symbol(data):
+    """The symbol named in a client event, or None. Keeps '-' and '^' (BRK-B, ^GSPC)."""
+    symbol = data.get('symbol') if isinstance(data, dict) else None
+    return symbol.upper() if is_safe_symbol(symbol) else None
+
+
 def register_socketio_events():
     """Register all SocketIO event handlers"""
+
+    SocketGate(socketio.server.eio).install()
 
     @socketio.on('connect')
     def handle_connect():
@@ -239,6 +401,11 @@ def register_socketio_events():
             cleanup_inactive_connections()
             limit_connections()
             connection_timestamps[request.sid] = time.time()
+            # Network connections have passed SocketGate, which verified this UID
+            user_id = request.environ.get(_UID_KEY)
+            if user_id:
+                _socket_users[request.sid] = user_id
+                connected_users[request.sid] = user_id
             emit('connected', {'message': 'Connected to server'})
         except Exception as e:
             logger.error("Error in connect handler: %s", e)
@@ -312,29 +479,24 @@ def register_socketio_events():
     @socketio.on('track_stock_view')
     def handle_track_stock_view(data):
         """Track which stock a user is actively viewing for priority updates"""
-        from app.utils.validation import sanitize_stock_symbol, validate_stock_symbol
         try:
             user_id = _socket_user(data)
-            symbol = sanitize_stock_symbol(data.get('symbol', ''))
+            symbol = _event_symbol(data)
 
-            if user_id and symbol and validate_stock_symbol(symbol):
-                active_stocks[user_id].add(symbol)
-                active_stocks_timestamps[user_id][symbol] = time.time()
+            if user_id and symbol:
+                _track_symbol(user_id, symbol)
                 logger.debug("User %s is viewing %s - adding to priority queue", user_id, symbol)
-            elif symbol and not validate_stock_symbol(symbol):
-                logger.warning("Invalid symbol rejected in track_stock_view: %s", symbol)
         except Exception as e:
             logger.error("Error tracking stock view: %s", e)
 
     @socketio.on('untrack_stock_view')
     def handle_untrack_stock_view(data):
         """Stop tracking a stock when user stops viewing it"""
-        from app.utils.validation import sanitize_stock_symbol, validate_stock_symbol
         try:
             user_id = _socket_user(data)
-            symbol = sanitize_stock_symbol(data.get('symbol', ''))
+            symbol = _event_symbol(data)
 
-            if user_id and symbol and validate_stock_symbol(symbol):
+            if user_id and symbol:
                 active_stocks[user_id].discard(symbol)
                 active_stocks_timestamps[user_id].pop(symbol, None)
                 logger.debug("User %s stopped viewing %s", user_id, symbol)
@@ -348,11 +510,10 @@ def register_socketio_events():
             user_id = _socket_user(data)
             symbols = data.get('symbols', [])
 
-            if user_id and symbols:
+            if user_id and isinstance(symbols, list):
                 for symbol in symbols[:20]:
-                    symbol = symbol.upper()
-                    active_stocks[user_id].add(symbol)
-                    active_stocks_timestamps[user_id][symbol] = time.time()
+                    if is_safe_symbol(symbol):
+                        _track_symbol(user_id, symbol.upper())
                 logger.debug("User %s searching %s stocks - adding to priority queue", user_id, len(symbols))
         except Exception as e:
             logger.error("Error tracking search stocks: %s", e)
@@ -393,7 +554,7 @@ def update_stock_prices():
                     active_stocks[user_id].discard(sym)
                     active_stocks_timestamps[user_id].pop(sym, None)
 
-            for sid, user_id in list(connected_users.items()):
+            for user_id in set(connected_users.values()):
                 if user_id:
                     try:
                         service = get_watchlist_service_lazy()
@@ -405,7 +566,7 @@ def update_stock_prices():
                             user_watchlists[user_id] = watchlist
                             for item in watchlist:
                                 symbol = item.get('symbol') or item.get('id')
-                                if symbol:
+                                if isinstance(symbol, str) and symbol:
                                     all_symbols.add(symbol)
                                     logger.debug("  Added %s to update queue", symbol)
                                 else:
@@ -437,13 +598,13 @@ def update_stock_prices():
             # Use Finnhub cached prices first (set by WS thread) — avoids hitting Alpaca
             if finnhub_feed.available and finnhub_feed.latest_prices:
                 for symbol in list(all_symbols_to_fetch):
-                    price = finnhub_feed.latest_prices.get(symbol)
+                    price, received_at = finnhub_feed.fresh_price(symbol) or (None, None)
                     if price and price > 0:
                         updated_symbols[symbol] = {
                             'symbol': symbol,
                             'name': symbol,
                             'price': price,
-                            'last_updated': datetime.now().isoformat(),
+                            'last_updated': datetime.fromtimestamp(received_at).isoformat(),
                             'is_priority': symbol in priority_symbols,
                         }
                 logger.info("[REALTIME] Finnhub cache covered %s/%s symbols", len(updated_symbols), len(all_symbols_to_fetch))
@@ -451,8 +612,7 @@ def update_stock_prices():
             symbols_not_covered = [s for s in all_symbols_to_fetch if s not in updated_symbols]
 
             batch_failed_symbols = set()
-            if symbols_not_covered and USE_ALPACA_API and alpaca_api:
-                all_symbols_to_fetch = symbols_not_covered  # only fetch what Finnhub missed
+            all_symbols_to_fetch = symbols_not_covered  # only fetch what Finnhub missed
 
             if all_symbols_to_fetch and USE_ALPACA_API and alpaca_api:
                 try:
@@ -550,7 +710,7 @@ def update_stock_prices():
                 try:
                     user_updates = []
                     for item in watchlist:
-                        symbol = item['symbol']
+                        symbol = item.get('symbol') or item.get('id')
 
                         if symbol in updated_symbols:
                             stock_data = updated_symbols[symbol]

@@ -4,6 +4,8 @@ import sys
 
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
+from urllib.parse import urlsplit
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from app.extensions import socketio, login_manager
 from app.config import Config
@@ -47,18 +49,63 @@ def _maybe_start_background_workers() -> None:
         logger.error("Failed to start background workers: %s", e, exc_info=True)
 
 
+_SETTINGS = (
+    'SECRET_KEY', 'MAX_CONTENT_LENGTH',
+    'SESSION_COOKIE_HTTPONLY', 'SESSION_COOKIE_SECURE', 'SESSION_COOKIE_SAMESITE',
+    'REMEMBER_COOKIE_HTTPONLY', 'REMEMBER_COOKIE_SECURE', 'REMEMBER_COOKIE_SAMESITE',
+)
+
+
+def _register_request_guards(app, allowed_origins):
+    """Body size limit, and CSRF protection for cookie-authenticated requests."""
+    trusted = set()
+    for origin in allowed_origins:
+        origin = origin.strip().rstrip('/')
+        trusted.add(origin if '://' in origin else f'https://{origin}')
+
+    @app.before_request
+    def reject_oversized_body():
+        # Checked up front so route-level exception handlers can't turn it into a 500
+        if (request.content_length or 0) > app.config['MAX_CONTENT_LENGTH']:
+            return jsonify({'error': 'Request is too large'}), 413
+
+    @app.before_request
+    def check_origin_for_cookie_auth():
+        """Browsers attach cookies to cross-site requests, so an unsafe request that
+        relies on one must come from our own frontend. Requests with a Bearer token
+        or without our cookies (including the Stripe webhook) are not affected."""
+        if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            return None
+        if (request.headers.get('Authorization') or '').startswith('Bearer '):
+            return None
+        cookie_names = (app.config['SESSION_COOKIE_NAME'],
+                        app.config.get('REMEMBER_COOKIE_NAME', 'remember_token'))
+        if not any(name in request.cookies for name in cookie_names):
+            return None
+        if request.path == '/api/billing/webhook':
+            return None
+
+        origin = request.headers.get('Origin')
+        if not origin:
+            referer = urlsplit(request.headers.get('Referer', ''))
+            if not referer.netloc:
+                return None  # not a browser; browsers send Origin on cross-site writes
+            origin = f'{referer.scheme}://{referer.netloc}'
+        if origin in trusted or urlsplit(origin).netloc == request.host:
+            return None
+        logger.warning("Blocked cross-site %s %s from origin %s", request.method, request.path, origin)
+        return jsonify({'error': 'Cross-site request blocked'}), 403
+
+
 def create_app():
     """Application factory for the Stock Watchlist App."""
     app = Flask(__name__)
-    app.config['SECRET_KEY'] = Config.SECRET_KEY
+    app.config.update({name: getattr(Config, name) for name in _SETTINGS})
 
     # -------------------------------------------------------------------
     # CORS
     # -------------------------------------------------------------------
-    is_production = (
-        os.environ.get('FLASK_ENV') == 'production'
-        or os.environ.get('RAILWAY_ENVIRONMENT') is not None
-    )
+    is_production = Config.IS_PRODUCTION
 
     allowed_origins = [
         "https://aistocksage.com",
@@ -115,6 +162,8 @@ def create_app():
             response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept, Origin, X-User-ID, Cache-Control, X-Request-Source'
         return response
 
+    _register_request_guards(app, allowed_origins)
+
     # -------------------------------------------------------------------
     # Initialize extensions
     # -------------------------------------------------------------------
@@ -128,6 +177,11 @@ def create_app():
         ping_interval=25,
     )
     login_manager.init_app(app)
+
+    # Outermost, so Flask and Socket.IO both see the real client IP. Only the entry
+    # added by the proxy is trusted; anything the client sent is ignored.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=Config.TRUSTED_PROXY_HOPS,
+                            x_proto=1, x_host=0)
 
     @login_manager.unauthorized_handler
     def unauthorized():

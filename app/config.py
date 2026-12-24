@@ -23,7 +23,14 @@ def _secret_key() -> str:
     return generated
 
 
+def _is_production() -> bool:
+    return (os.environ.get('FLASK_ENV') == 'production'
+            or os.environ.get('RAILWAY_ENVIRONMENT') is not None)
+
+
 class Config:
+    IS_PRODUCTION = _is_production()
+
     SECRET_KEY = _secret_key()
 
     # Firebase
@@ -39,3 +46,20 @@ class Config:
     DEBUG = os.environ.get('DEBUG', 'False').lower() == 'true'
     PORT = int(os.environ.get('PORT', 5000))
     PERMANENT_SESSION_LIFETIME = timedelta(days=7)
+
+    # Request limits. 1 MB covers the profile picture upload (700k base64 characters).
+    MAX_CONTENT_LENGTH = 1024 * 1024
+
+    # Reverse proxies in front of the app (Railway: 1). Used to find the client's IP.
+    TRUSTED_PROXY_HOPS = int(os.environ.get('TRUSTED_PROXY_HOPS', 1))
+
+    # Session cookie. The frontend can be on a different site from the API
+    # (aistocksage.com calling *.up.railway.app), so production needs SameSite=None,
+    # which browsers only accept with Secure. Local http development keeps Lax.
+    # Cross-site POSTs are rejected by the Origin check in app/__init__.py.
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SECURE = IS_PRODUCTION
+    SESSION_COOKIE_SAMESITE = 'None' if IS_PRODUCTION else 'Lax'
+    REMEMBER_COOKIE_HTTPONLY = True
+    REMEMBER_COOKIE_SECURE = IS_PRODUCTION
+    REMEMBER_COOKIE_SAMESITE = SESSION_COOKIE_SAMESITE

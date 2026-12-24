@@ -4,7 +4,9 @@ import requests
 import os
 import time
 import threading
-from collections import deque, defaultdict
+import re
+from collections import deque, OrderedDict
+from urllib.parse import quote
 from typing import Dict, List
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import logging
@@ -38,6 +40,56 @@ def _call_yahoo(fn, label, default):
         return default
 
 # =============================================================================
+# SYMBOL VALIDATION AND BOUNDED STORAGE
+# =============================================================================
+# Symbols come from anonymous visitors and end up in upstream URLs and caches.
+
+_SAFE_SYMBOL = re.compile(r'\^?[A-Za-z0-9][A-Za-z0-9.\-=&]{0,19}')
+# Alpaca rejects a whole batch over one malformed symbol (indices like ^GSPC,
+# Yahoo-style BRK-B), so only plain US tickers and class shares are sent to it.
+_ALPACA_SYMBOL = re.compile(r'[A-Z]{1,6}(\.[A-Z]{1,3})?')
+
+MAX_CACHE_ENTRIES = 1000
+
+_KEY_PARAM = re.compile(r'((?:token|apikey|api_key)=)[^&\s\'")]+', re.IGNORECASE)
+_SECRET_ENV = ('FINNHUB_API_KEY', 'ALPHA_VANTAGE_API_KEY', 'FMP_API_KEY',
+               'ALPACA_API_KEY', 'ALPACA_SECRET_KEY')
+
+
+def redact(value):
+    """Text of an error with API keys removed. requests puts the full URL,
+    query string included, into its exception messages."""
+    text = _KEY_PARAM.sub(r'\1***', str(value))
+    for name in _SECRET_ENV:
+        secret = os.getenv(name, '')
+        if len(secret) >= 8:
+            text = text.replace(secret, '***')
+    return text
+
+
+def is_safe_symbol(symbol):
+    return isinstance(symbol, str) and _SAFE_SYMBOL.fullmatch(symbol) is not None
+
+
+def is_alpaca_symbol(symbol):
+    return isinstance(symbol, str) and _ALPACA_SYMBOL.fullmatch(symbol) is not None
+
+
+class BoundedDict(OrderedDict):
+    """A dict that drops its least recently written entry once full."""
+    def __init__(self, maxsize=MAX_CACHE_ENTRIES):
+        super().__init__()
+        self.maxsize = maxsize
+        self._write_lock = threading.RLock()
+
+    def __setitem__(self, key, value):
+        with self._write_lock:
+            super().__setitem__(key, value)
+            self.move_to_end(key)
+            while len(self) > self.maxsize:
+                del self[next(iter(self))]
+
+# =============================================================================
 # IMPROVED CIRCUIT BREAKER - Per-Endpoint Tracking
 # =============================================================================
 
@@ -49,20 +101,22 @@ class ImprovedCircuitBreaker:
     def __init__(self, failure_threshold=3, recovery_timeout=30):
         self.failure_threshold = failure_threshold
         self.recovery_timeout = recovery_timeout
-        # Track failures per endpoint
-        self.endpoint_states = defaultdict(lambda: {
-            'state': 'CLOSED',
-            'failure_count': 0,
-            'last_failure_time': None
-        })
+        # Track failures per endpoint. Endpoint keys include the symbol.
+        self._states = BoundedDict()
         self._lock = threading.Lock()
+
+    @property
+    def endpoint_states(self):
+        """Snapshot of every tracked endpoint, for monitoring."""
+        with self._lock:
+            return dict(self._states)
 
     def call(self, func, endpoint_key='default', *args, **kwargs):
         """Execute function with circuit breaker protection per endpoint"""
         with self._lock:
-            state = self.endpoint_states[endpoint_key]
+            state = self._states.get(endpoint_key)
 
-            if state['state'] == 'OPEN':
+            if state and state['state'] == 'OPEN':
                 if time.time() - state['last_failure_time'] > self.recovery_timeout:
                     state['state'] = 'HALF_OPEN'
                     logger.info("[CIRCUIT:%s] HALF_OPEN - testing service", endpoint_key)
@@ -80,16 +134,24 @@ class ImprovedCircuitBreaker:
     def _on_success(self, endpoint_key):
         """Handle successful call"""
         with self._lock:
-            state = self.endpoint_states[endpoint_key]
+            state = self._states.get(endpoint_key)
+            if not state:
+                return
             if state['state'] == 'HALF_OPEN':
                 logger.info("[CIRCUIT:%s] Service recovered - CLOSED", endpoint_key)
                 state['state'] = 'CLOSED'
-                state['failure_count'] = 0
+            # Only consecutive failures count towards the threshold
+            state['failure_count'] = 0
 
     def _on_failure(self, endpoint_key):
         """Handle failed call"""
         with self._lock:
-            state = self.endpoint_states[endpoint_key]
+            state = self._states.get(endpoint_key) or {
+                'state': 'CLOSED',
+                'failure_count': 0,
+                'last_failure_time': None
+            }
+            self._states[endpoint_key] = state
             state['failure_count'] += 1
             state['last_failure_time'] = time.time()
 
@@ -100,7 +162,8 @@ class ImprovedCircuitBreaker:
     def get_state(self, endpoint_key='default'):
         """Get current state for debugging"""
         with self._lock:
-            return self.endpoint_states[endpoint_key]['state']
+            state = self._states.get(endpoint_key)
+            return state['state'] if state else 'CLOSED'
 
 # =============================================================================
 # REQUEST QUEUE FOR RATE LIMIT MANAGEMENT
@@ -199,8 +262,8 @@ class SmartCache:
     """
     Cache with staleness detection and intelligent invalidation
     """
-    def __init__(self, default_ttl=30):
-        self.cache = {}
+    def __init__(self, default_ttl=30, maxsize=MAX_CACHE_ENTRIES):
+        self.cache = BoundedDict(maxsize)
         self.default_ttl = default_ttl
         self._lock = threading.Lock()
 
@@ -304,7 +367,7 @@ class NewsAPI:
                 logger.error("Finnhub news error: %s", response.status_code)
                 return []
         except Exception as e:
-            logger.error("Error fetching market news: %s", e)
+            logger.error("Error fetching market news: %s", redact(e))
             return []
 
     def get_company_news(self, symbol, limit=5, page=1):
@@ -336,7 +399,7 @@ class NewsAPI:
                 logger.error("Finnhub company news error for %s: %s", symbol, response.status_code)
                 return []
         except Exception as e:
-            logger.error("Error fetching company news for %s: %s", symbol, e)
+            logger.error("Error fetching company news for %s: %s", symbol, redact(e))
             return []
 
 
@@ -352,7 +415,7 @@ class StocktwitsAPI:
 
     def __init__(self):
         self.base_url = "https://api.stocktwits.com/api/2"
-        self.cache = {}
+        self.cache = BoundedDict(500)
         self.cache_ttl = 60  # Cache for 60 seconds to avoid rate limiting
 
     def get_stock_messages(self, symbol, limit=15, max_id=None):
@@ -368,6 +431,8 @@ class StocktwitsAPI:
             Dictionary with messages list and cursor info for pagination
         """
         symbol = symbol.upper()
+        if not is_safe_symbol(symbol):
+            return {'messages': [], 'cursor': None, 'has_more': False}
         cache_key = f"stocktwits:{symbol}"
 
         # Only use cache for initial load (no max_id), not for pagination
@@ -382,7 +447,7 @@ class StocktwitsAPI:
                 }
 
         try:
-            url = f"{self.base_url}/streams/symbol/{symbol}.json"
+            url = f"{self.base_url}/streams/symbol/{quote(symbol, safe='')}.json"
             params = {}
             if max_id:
                 params['max'] = max_id
@@ -465,7 +530,7 @@ class StocktwitsAPI:
             print(f"Stocktwits: Request timeout for {symbol}")
             return self._get_cached_or_empty_dict(cache_key, limit)
         except Exception as e:
-            print(f"Stocktwits error for {symbol}: {e}")
+            print(f"Stocktwits error for {symbol}: {redact(e)}")
             return self._get_cached_or_empty_dict(cache_key, limit)
 
     def get_trending_symbols(self, limit=10):
@@ -494,15 +559,17 @@ class StocktwitsAPI:
                 return []
 
         except Exception as e:
-            print(f"Stocktwits trending error: {e}")
+            print(f"Stocktwits trending error: {redact(e)}")
             return []
 
     def get_symbol_sentiment(self, symbol):
         """Get overall sentiment summary for a symbol"""
         symbol = symbol.upper()
+        if not is_safe_symbol(symbol):
+            return None
 
         try:
-            url = f"{self.base_url}/streams/symbol/{symbol}.json"
+            url = f"{self.base_url}/streams/symbol/{quote(symbol, safe='')}.json"
             headers = {
                 'User-Agent': 'StockWatchlistApp/1.0'
             }
@@ -523,7 +590,7 @@ class StocktwitsAPI:
                 return None
 
         except Exception as e:
-            print(f"Stocktwits sentiment error for {symbol}: {e}")
+            print(f"Stocktwits sentiment error for {symbol}: {redact(e)}")
             return None
 
     def _calculate_sentiment(self, messages):
@@ -640,7 +707,7 @@ class YahooFinanceAPI:
                 print("Yahoo search error:", response.status_code)
                 return self.get_fallback_search_results(query, limit)
         except Exception as e:
-            print("Error searching stocks:", e)
+            print("Error searching stocks:", redact(e))
             return self.get_fallback_search_results(query, limit)
 
     def get_fallback_search_results(self, query, limit=10):
@@ -670,6 +737,8 @@ class YahooFinanceAPI:
 
     def get_real_time_data(self, symbol):
         """Get real-time data with caching"""
+        if not is_safe_symbol(symbol):
+            return None
         cache_key = f"price:{symbol}"
         cached = self.cache.get(cache_key, max_age=30)  # 30s cache for prices
         if cached:
@@ -708,11 +777,13 @@ class YahooFinanceAPI:
             return result
 
         except Exception as e:
-            print(f"Error retrieving real-time data for {symbol}: {e}")
+            print(f"Error retrieving real-time data for {symbol}: {redact(e)}")
             return None
 
     def get_info(self, symbol):
         """Get comprehensive company information"""
+        if not is_safe_symbol(symbol):
+            return {}
         cache_key = f"info:{symbol}"
         cached = self.cache.get(cache_key, max_age=300)  # 5 min cache
         if cached:
@@ -739,11 +810,13 @@ class YahooFinanceAPI:
                 return {}
 
         except Exception as e:
-            print(f"Error retrieving info for {symbol}: {e}")
+            print(f"Error retrieving info for {symbol}: {redact(e)}")
             return {}
 
     def get_historical_data(self, symbol, start_date, end_date):
         """Get historical data"""
+        if not is_safe_symbol(symbol):
+            return None
         return _call_yahoo(
             lambda: self._fetch_historical_data(symbol, start_date, end_date),
             f"history for {symbol}",
@@ -769,11 +842,13 @@ class YahooFinanceAPI:
             return historical_data
 
         except Exception as e:
-            print(f"Error retrieving historical data for {symbol}: {e}")
+            print(f"Error retrieving historical data for {symbol}: {redact(e)}")
             return None
 
     def get_ohlcv_data(self, symbol, start_date, end_date, interval='1d'):
         """Get OHLCV (Open, High, Low, Close, Volume) historical data for charts"""
+        if not is_safe_symbol(symbol):
+            return None
         try:
             stock = yf.Ticker(symbol)
             hist = stock.history(start=start_date, end=end_date, interval=interval)
@@ -796,11 +871,13 @@ class YahooFinanceAPI:
             return ohlcv_data
 
         except Exception as e:
-            print(f"Error retrieving OHLCV data for {symbol}: {e}")
+            print(f"Error retrieving OHLCV data for {symbol}: {redact(e)}")
             return None
 
     def get_day_change_percent(self, symbol: str, date_str: str) -> float:
         """Compute close-to-close percent change for a specific trading date"""
+        if not is_safe_symbol(symbol):
+            return 0.0
         try:
             target_date = datetime.strptime(date_str, "%Y-%m-%d")
             end_date = (target_date + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -821,7 +898,7 @@ class YahooFinanceAPI:
                 return float((close_today / close_prev - 1.0) * 100.0)
             return 0.0
         except Exception as e:
-            print(f"Error computing day change percent for {symbol} on {date_str}: {e}")
+            print(f"Error computing day change percent for {symbol} on {date_str}: {redact(e)}")
             return 0.0
 
 # =============================================================================
@@ -885,7 +962,7 @@ class ImprovedAlpacaAPI:
         self.request_queue = RequestQueue(max_requests_per_minute=180)  # Stay under 200 limit
         self.circuit_breaker = ImprovedCircuitBreaker(failure_threshold=3, recovery_timeout=30)
         self.cache = SmartCache(default_ttl=30)  # 30s cache for prices
-        self._company_name_cache = {}
+        self._company_name_cache = BoundedDict(2000)
 
         if not self.api_key or not self.secret_key:
             print("[ALPACA] Warning: API keys not set")
@@ -911,7 +988,7 @@ class ImprovedAlpacaAPI:
         """
         Get real-time stock data with improved retry logic and caching
         """
-        if not self.api_key or not self.secret_key:
+        if not self.api_key or not self.secret_key or not is_alpaca_symbol(symbol):
             return None
 
         # Check cache first
@@ -992,7 +1069,7 @@ class ImprovedAlpacaAPI:
         try:
             return self.circuit_breaker.call(_fetch, endpoint_key=endpoint_key)
         except Exception as e:
-            print(f"🚫 [ALPACA] Failed for {symbol}: {e}")
+            print(f"🚫 [ALPACA] Failed for {symbol}: {redact(e)}")
             return None
 
     def get_batch_snapshots(self, symbols: List[str], use_cache=True) -> Dict:
@@ -1003,6 +1080,7 @@ class ImprovedAlpacaAPI:
         if not self.api_key or not self.secret_key:
             return {}
 
+        symbols = [s for s in symbols if is_alpaca_symbol(s)]
         if not symbols:
             return {}
 
@@ -1089,13 +1167,16 @@ class ImprovedAlpacaAPI:
             self.circuit_breaker.call(_batch_fetch, endpoint_key=endpoint_key)
             return results
         except Exception as e:
-            print(f"🚫 [ALPACA BATCH] Failed: {e}")
+            print(f"🚫 [ALPACA BATCH] Failed: {redact(e)}")
             return results
 
     def _get_company_name(self, symbol, timeout=3):
         """Get company name with caching"""
-        if symbol in self._company_name_cache:
-            return self._company_name_cache[symbol]
+        cached = self._company_name_cache.get(symbol)
+        if cached:
+            return cached
+        if not is_alpaca_symbol(symbol):
+            return symbol
 
         try:
             url = f'{self.base_url}/assets/{symbol}'
@@ -1108,14 +1189,14 @@ class ImprovedAlpacaAPI:
                 self._company_name_cache[symbol] = name
                 return name
         except Exception as e:
-            print(f"[ALPACA] Error getting name for {symbol}: {e}")
+            print(f"[ALPACA] Error getting name for {symbol}: {redact(e)}")
 
         self._company_name_cache[symbol] = symbol
         return symbol
 
     def get_info(self, symbol):
         """Get company information (limited compared to Yahoo)"""
-        if not self.api_key or not self.secret_key:
+        if not self.api_key or not self.secret_key or not is_alpaca_symbol(symbol):
             return {}
 
         try:
@@ -1148,7 +1229,7 @@ class ImprovedAlpacaAPI:
 
                 return info
         except Exception as e:
-            print(f"Error getting Alpaca info for {symbol}: {e}")
+            print(f"Error getting Alpaca info for {symbol}: {redact(e)}")
 
         return {}
 
@@ -1200,7 +1281,7 @@ class FinnhubAPI:
             print(f'Finnhub timeout for {symbol}')
             return {'ceo': '-', 'description': '-'}
         except Exception as e:
-            print(f'Error fetching Finnhub profile for {symbol}: {e}')
+            print(f'Error fetching Finnhub profile for {symbol}: {redact(e)}')
             return {'ceo': '-', 'description': '-'}
 
     def get_earnings_calendar(self, from_date=None, to_date=None):
@@ -1223,7 +1304,7 @@ class FinnhubAPI:
                 print(f'Finnhub earnings calendar error: {response.status_code}')
                 return []
         except Exception as e:
-            print(f'Error fetching Finnhub earnings calendar: {e}')
+            print(f'Error fetching Finnhub earnings calendar: {redact(e)}')
             return []
 
     def get_insider_transactions(self, symbol):
@@ -1240,7 +1321,7 @@ class FinnhubAPI:
                 print(f'Finnhub insider transactions error: {response.status_code}')
                 return []
         except Exception as e:
-            print(f'Error fetching Finnhub insider transactions for {symbol}: {e}')
+            print(f'Error fetching Finnhub insider transactions for {symbol}: {redact(e)}')
             return []
 
     def get_recommendation_trends(self, symbol):
@@ -1256,7 +1337,7 @@ class FinnhubAPI:
                 print(f'Finnhub recommendation error: {response.status_code}')
                 return []
         except Exception as e:
-            print(f'Error fetching Finnhub recommendations for {symbol}: {e}')
+            print(f'Error fetching Finnhub recommendations for {symbol}: {redact(e)}')
             return []
 
     def get_price_target(self, symbol):
@@ -1272,7 +1353,7 @@ class FinnhubAPI:
                 print(f'Finnhub price target error: {response.status_code}')
                 return {}
         except Exception as e:
-            print(f'Error fetching Finnhub price target for {symbol}: {e}')
+            print(f'Error fetching Finnhub price target for {symbol}: {redact(e)}')
             return {}
 
 class AlphaVantageAPI:
@@ -1305,7 +1386,7 @@ class AlphaVantageAPI:
                         'website': data.get('Website', '')
                     }
         except Exception as e:
-            print(f'Alpha Vantage error for {symbol}: {e}')
+            print(f'Alpha Vantage error for {symbol}: {redact(e)}')
         return {}
 
 class FinancialModelingPrepAPI:
@@ -1317,7 +1398,9 @@ class FinancialModelingPrepAPI:
     def get_company_profile(self, symbol):
         """Get company profile"""
         try:
-            url = f'{self.base_url}/profile/{symbol}'
+            if not is_safe_symbol(symbol):
+                return {}
+            url = f"{self.base_url}/profile/{quote(symbol, safe='')}"
             params = {'apikey': self.api_key}
             response = requests.get(url, params=params, timeout=5)
             if response.status_code == 200:
@@ -1339,7 +1422,7 @@ class FinancialModelingPrepAPI:
                         'country': company.get('country', '')
                     }
         except Exception as e:
-            print(f'Financial Modeling Prep error for {symbol}: {e}')
+            print(f'Financial Modeling Prep error for {symbol}: {redact(e)}')
         return {}
 
 class CompanyInfoService:
