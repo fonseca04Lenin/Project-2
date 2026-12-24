@@ -14,6 +14,8 @@ export interface WatchItem extends StockItem {
     original_price?: number;
     notes?: string;
     date_added?: string;
+    /** Yesterday's close, so live prices can update the day change. */
+    prev_close?: number;
     target_price?: number;
     stop_loss?: number;
     _dir?: 1 | -1;
@@ -45,8 +47,13 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
             api.stocks.company(sym).then((d: any) => {
                 const price = Number(d?.price);
                 if (!(price > 0)) return;
+                const change = Number(d.priceChange);
                 setItems((prev) => prev.map((x) => (x.symbol === sym
-                    ? { ...x, current_price: price, price, change_percent: Number(d.priceChangePercent ?? d.percentageChange ?? x.change_percent ?? 0) }
+                    ? {
+                        ...x, current_price: price, price,
+                        change_percent: Number(d.priceChangePercent ?? d.percentageChange ?? x.change_percent ?? 0),
+                        prev_close: Number.isFinite(change) && change !== 0 ? price - change : x.prev_close,
+                    }
                     : x)));
             }).catch(() => {});
         });
@@ -62,7 +69,7 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
                 const old = new Map(prev.map((x) => [x.symbol, x]));
                 return rows.map((r) => {
                     const o = old.get(r.symbol);
-                    return o ? { ...r, current_price: r.current_price ?? o.current_price, price: r.price ?? o.price, change_percent: r.change_percent ?? o.change_percent } : r;
+                    return o ? { ...r, current_price: r.current_price ?? o.current_price, price: r.price ?? o.price, change_percent: r.change_percent ?? o.change_percent, prev_close: o.prev_close } : r;
                 });
             });
             // The list endpoint has no prices, so fetch them; the socket keeps them live after that.
@@ -121,7 +128,8 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
                         ...cur,
                         current_price: u.price,
                         price: u.price,
-                        change_percent: u.change_percent ?? u.price_change_percent ?? u.priceChangePercent ?? cur.change_percent,
+                        // The feed sends prices only; the day change is worked out from yesterday's close.
+                        change_percent: cur.prev_close ? ((u.price - cur.prev_close) / cur.prev_close) * 100 : cur.change_percent,
                         _dir: u.price > old ? 1 : u.price < old ? -1 : cur._dir,
                         _last_updated: u.last_updated,
                     });

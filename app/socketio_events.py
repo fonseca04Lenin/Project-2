@@ -185,20 +185,12 @@ def _emit_finnhub_price(symbol, price):
         return
 
     ts = datetime.now().isoformat()
-    for user_id, original_price in user_map.items():
-        price_change = price_change_pct = 0.0
-        if original_price and original_price > 0:
-            price_change = price - original_price
-            price_change_pct = (price_change / original_price) * 100
+    for user_id in user_map:
         try:
             socketio.emit('watchlist_updated', {
                 'prices': [{
                     'symbol': symbol,
                     'price': price,
-                    'price_change': round(price_change, 4),
-                    'price_change_percent': round(price_change_pct, 4),
-                    'change_percent': round(price_change_pct, 4),
-                    'priceChangePercent': round(price_change_pct, 4),
                     'last_updated': ts,
                     '_fresh': True,
                 }],
@@ -715,21 +707,8 @@ def update_stock_prices():
                         if symbol in updated_symbols:
                             stock_data = updated_symbols[symbol]
 
-                            original_price = item.get('original_price', 0)
-                            current_price = stock_data.get('price', 0)
-                            price_change = 0
-                            price_change_percent = 0
-
-                            if original_price and original_price > 0 and current_price > 0:
-                                price_change = current_price - original_price
-                                price_change_percent = (price_change / original_price) * 100
-
                             user_updates.append({
                                 **stock_data,
-                                'price_change': price_change,
-                                'price_change_percent': price_change_percent,
-                                'change_percent': price_change_percent,
-                                'priceChangePercent': price_change_percent,
                                 'category': item.get('category', 'General'),
                                 'priority': item.get('priority', 'medium'),
                                 '_fresh': True

@@ -7,6 +7,7 @@ from app.services.services import authenticate_request, ensure_watchlist_service
 from app.services.cache_service import cache_get, cache_set
 from app.services.ai_gateway import generate as ai_generate
 from app.utils.validation import normalize_symbol
+from app.services.stock import to_yahoo_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +285,7 @@ def thesis_builder():
     try:
         import yfinance as yf
 
-        ticker = yf.Ticker(symbol)
+        ticker = yf.Ticker(to_yahoo_symbol(symbol))
         info = ticker.info or {}
 
         current_price = info.get('currentPrice') or info.get('regularMarketPrice') or 0
@@ -715,7 +716,7 @@ def earnings_breakdown():
     try:
         import yfinance as yf
 
-        ticker = yf.Ticker(symbol)
+        ticker = yf.Ticker(to_yahoo_symbol(symbol))
         info = ticker.info or {}
         company_name = info.get('longName') or info.get('shortName') or symbol
         sector = info.get('sector', 'Unknown')
