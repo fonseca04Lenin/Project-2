@@ -67,6 +67,20 @@ def redact(value):
     return text
 
 
+# Share classes are written BRK.B by Alpaca and BRK-B by Yahoo. Only A and B are
+# converted: other one-letter suffixes such as .L are exchanges.
+_DASH_CLASS = re.compile(r'^([A-Z]{1,5})-([AB])$')
+_DOT_CLASS = re.compile(r'^([A-Z]{1,5})\.([AB])$')
+
+
+def to_alpaca_symbol(symbol):
+    return _DASH_CLASS.sub(r'\1.\2', symbol)
+
+
+def to_yahoo_symbol(symbol):
+    return _DOT_CLASS.sub(r'\1-\2', symbol)
+
+
 def is_safe_symbol(symbol):
     return isinstance(symbol, str) and _SAFE_SYMBOL.fullmatch(symbol) is not None
 
@@ -748,7 +762,7 @@ class YahooFinanceAPI:
 
     def _fetch_real_time_data(self, symbol, cache_key):
         try:
-            stock = yf.Ticker(symbol)
+            stock = yf.Ticker(to_yahoo_symbol(symbol))
             info = stock.info
 
             # Try different price fields
@@ -793,7 +807,7 @@ class YahooFinanceAPI:
 
     def _fetch_info(self, symbol, cache_key):
         try:
-            stock = yf.Ticker(symbol)
+            stock = yf.Ticker(to_yahoo_symbol(symbol))
             time.sleep(0.2)
 
             info = stock.info
@@ -825,7 +839,7 @@ class YahooFinanceAPI:
 
     def _fetch_historical_data(self, symbol, start_date, end_date):
         try:
-            stock = yf.Ticker(symbol)
+            stock = yf.Ticker(to_yahoo_symbol(symbol))
             hist = stock.history(start=start_date, end=end_date)
 
             if hist.empty:
@@ -850,7 +864,7 @@ class YahooFinanceAPI:
         if not is_safe_symbol(symbol):
             return None
         try:
-            stock = yf.Ticker(symbol)
+            stock = yf.Ticker(to_yahoo_symbol(symbol))
             hist = stock.history(start=start_date, end=end_date, interval=interval)
 
             if hist.empty:
@@ -883,7 +897,7 @@ class YahooFinanceAPI:
             end_date = (target_date + timedelta(days=1)).strftime("%Y-%m-%d")
             start_date = (target_date - timedelta(days=10)).strftime("%Y-%m-%d")
 
-            stock = yf.Ticker(symbol)
+            stock = yf.Ticker(to_yahoo_symbol(symbol))
             hist = stock.history(start=start_date, end=end_date)
             if hist is None or hist.empty or len(hist) < 2:
                 return 0.0
@@ -1506,21 +1520,12 @@ class CompanyInfoService:
         return None
 
     def _format_dividend_yield(self, value):
-        """Format dividend yield"""
-        if not value:
-            return None
+        """Format Yahoo's dividendYield, which is already a percentage (0.89 means 0.89%)."""
         try:
-            if isinstance(value, str):
-                value = value.replace('%', '')
-                value = float(value)
-            if isinstance(value, (int, float)):
-                if value < 1 and value > 0:
-                    return f"{value*100:.2f}%"
-                elif value >= 1:
-                    return f"{value:.2f}%"
-        except:
-            return str(value) + '%' if value else None
-        return None
+            value = float(str(value).replace('%', ''))
+        except (TypeError, ValueError):
+            return None
+        return f"{value:.2f}%" if value > 0 else None
 
     def _format_website(self, value):
         """Format website URL"""

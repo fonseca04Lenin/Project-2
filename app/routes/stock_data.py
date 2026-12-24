@@ -13,6 +13,7 @@ from app.services.services import (
     get_stock_with_fallback, get_stock_alpaca_only, stock_symbol_index_service,
 )
 from app.utils.rate_limit import rate_limit, is_valid_symbol, invalid_symbol_response
+from app.services.stock import to_yahoo_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -616,7 +617,7 @@ def get_chart_data(symbol):
 
     try:
         import yfinance as yf
-        ticker = yf.Ticker(symbol)
+        ticker = yf.Ticker(to_yahoo_symbol(symbol))
 
         if period:
             hist = ticker.history(period=period, interval=interval)

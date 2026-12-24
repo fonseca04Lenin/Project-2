@@ -84,7 +84,7 @@ function Correlation({ symbols }: { symbols: string[] }) {
     return (
         <>
             <div className="scroll">
-                <div className="corr" style={{ minWidth: 80 + data.symbols.length * 52 }}>
+                <div className="corr" style={{ minWidth: 80 + data.symbols.length * 52, maxWidth: 64 + data.symbols.length * 96 }}>
                     <div style={tpl}><span />{data.symbols.map((s) => <span key={s} className="h">{s}</span>)}</div>
                     {data.symbols.map((a, i) => (
                         <div key={a} style={tpl}>
@@ -220,8 +220,8 @@ export default function Watchlist() {
                 </div>
 
                 <div className="strip rise" style={{ animationDelay: '60ms' }}>
-                    <div><small>Best today</small><b>{stats.best ? <>{stats.best.symbol} <span className="up num" style={{ fontSize: 16 }}>{pct(itemChange(stats.best))}</span></> : '—'}</b></div>
-                    <div><small>Worst today</small><b>{stats.worst ? <>{stats.worst.symbol} <span className="down num" style={{ fontSize: 16 }}>{pct(itemChange(stats.worst))}</span></> : '—'}</b></div>
+                    <div><small>Best today</small><b>{stats.best ? <>{stats.best.symbol} <span className={`num ${itemChange(stats.best)! >= 0 ? 'up' : 'down'}`} style={{ fontSize: 16 }}>{pct(itemChange(stats.best))}</span></> : '—'}</b></div>
+                    <div><small>Worst today</small><b>{stats.worst ? <>{stats.worst.symbol} <span className={`num ${itemChange(stats.worst)! >= 0 ? 'up' : 'down'}`} style={{ fontSize: 16 }}>{pct(itemChange(stats.worst))}</span></> : '—'}</b></div>
                     <div><small>Average since added</small><b className={`num ${(stats.avg ?? 0) >= 0 ? 'up' : 'down'}`}>{pct(stats.avg)}</b></div>
                     <div><small>Biggest category</small><b>{stats.top ? `${stats.top[0]} · ${stats.top[1]}` : '—'}</b></div>
                 </div>

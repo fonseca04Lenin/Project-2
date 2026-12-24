@@ -354,12 +354,15 @@ class ChatService:
             watchlist_data = []
             for item, symbol in items:
                 quote = quotes.get(symbol, {})
+                price, original = quote.get('price'), item.get('original_price')
+                since_added = round((price - original) / original * 100, 2) if price and original else None
                 watchlist_data.append({
                     'symbol': symbol,
                     'name': item.get('company_name') or quote.get('name') or symbol,
                     'current_price': quote.get('price'),
                     'change_percent': quote.get('change_percent'),
-                    'original_price': item.get('original_price'),
+                    'original_price': original,
+                    'change_since_added_percent': since_added,
                     'category': item.get('category', 'General'),
                     'priority': item.get('priority', 'medium'),
                     'notes': item.get('notes', ''),
@@ -1378,7 +1381,7 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
 
 User Context:
 - User ID: {user_id}
-- Watchlist ({len(serialized_context['watchlist'])} stocks, first {PROMPT_WATCHLIST_ITEMS} shown; use get_watchlist_details for all; null means unknown): {json.dumps(serialized_context['watchlist'][:PROMPT_WATCHLIST_ITEMS], indent=2)}
+- Watchlist ({len(serialized_context['watchlist'])} stocks, first {PROMPT_WATCHLIST_ITEMS} shown; use get_watchlist_details for all; null means unknown; change_percent is today's move, change_since_added_percent is the move from original_price): {json.dumps(serialized_context['watchlist'][:PROMPT_WATCHLIST_ITEMS], indent=2)}
 - Recent conversation: {json.dumps(serialized_context['recent_conversation'], indent=2)}
 
         Your Capabilities:
