@@ -94,51 +94,72 @@ def get_daily_chat_usage(user_id: str) -> int:
         return 0
 
 
-def _increment_chat_usage(user_id: str) -> int:
-    """Atomically increments today's usage and returns the new count."""
+# The gates below protect paid AI calls. Each checks and counts in one Firestore
+# transaction, so parallel requests cannot all pass on the same count. When a
+# limited counter cannot be used (database down, or too much contention) they
+# fail CLOSED with `unavailable`, which callers report as 503, not as an upgrade
+# prompt. Plans with no limit have nothing to enforce and are let through.
+LIMITS_UNAVAILABLE_MESSAGE = "We can't check your usage right now. Please try again in a moment."
+
+
+def _consume_quota(collection: str, user_id: str, field: str, limit: int):
+    """
+    Counts one use if the counter is under `limit`.
+    Returns (allowed, count). Raises if the counter cannot be read or written.
+    """
+    from google.cloud.firestore_v1 import transactional
+    db = _get_db()
+    ref = db.collection(collection).document(user_id)
+
+    @transactional
+    def consume(transaction):
+        doc = ref.get(transaction=transaction)
+        used = int(((doc.to_dict() or {}) if doc.exists else {}).get(field, 0))
+        if used >= limit:
+            return False, used
+        transaction.set(ref, {field: used + 1}, merge=True)
+        return True, used + 1
+
+    return consume(db.transaction())
+
+
+def _increment_chat_usage(user_id: str):
+    """Counts a message on an unlimited plan. Returns the new count, or None."""
     from google.cloud.firestore_v1 import Increment
     today = _today_utc()
     try:
-        db = _get_db()
-        ref = db.collection('daily_usage').document(user_id)
+        ref = _get_db().collection('daily_usage').document(user_id)
         ref.set({today: Increment(1)}, merge=True)
-        doc = ref.get()
-        return int((doc.to_dict() or {}).get(today, 1))
+        return int((ref.get().to_dict() or {}).get(today, 1))
     except Exception as e:
         logger.error("Error incrementing usage for %s: %s", user_id, e)
-        return 1
+        return None
+
+
+def _daily_gate(user_id: str, tier: str, field: str, limit: int) -> dict:
+    result = {'allowed': False, 'used': None, 'limit': limit, 'tier': tier, 'upgrade_required': False}
+    try:
+        allowed, used = _consume_quota('daily_usage', user_id, field, limit)
+    except Exception as e:
+        logger.error("Error checking %s usage for %s: %s", field, user_id, e)
+        return {**result, 'unavailable': True}
+    return {**result, 'allowed': allowed, 'used': used, 'upgrade_required': not allowed}
 
 
 def check_and_increment_chat_usage(user_id: str) -> dict:
     """
-    Gate for chat messages. Checks daily limit then atomically increments.
+    Gate for chat messages. Checks and counts against the daily limit.
     Returns dict with: allowed, used, limit, tier, upgrade_required.
 
     CALL THIS before processing any chat message.
     """
-    sub = get_user_subscription(user_id)
-    tier = sub['tier']
-    plan = PLANS.get(tier, PLANS['free'])
-    limit = plan['chat_daily_limit']
-    used = get_daily_chat_usage(user_id)
+    tier = get_user_subscription(user_id)['tier']
+    limit = PLANS.get(tier, PLANS['free'])['chat_daily_limit']
 
-    if limit is not None and used >= limit:
-        return {
-            'allowed': False,
-            'used': used,
-            'limit': limit,
-            'tier': tier,
-            'upgrade_required': True,
-        }
-
-    new_count = _increment_chat_usage(user_id)
-    return {
-        'allowed': True,
-        'used': new_count,
-        'limit': limit,
-        'tier': tier,
-        'upgrade_required': False,
-    }
+    if limit is None:
+        return {'allowed': True, 'used': _increment_chat_usage(user_id), 'limit': None,
+                'tier': tier, 'upgrade_required': False}
+    return _daily_gate(user_id, tier, _today_utc(), limit)
 
 
 def check_hourly_rate_limit(user_id: str, limit: int = 60) -> dict:
@@ -146,23 +167,23 @@ def check_hourly_rate_limit(user_id: str, limit: int = 60) -> dict:
     Checks and atomically increments per-user hourly request count in Firestore.
     Collection: hourly_usage/{user_id}  Field: 'YYYY-MM-DD-HH'
 
-    Returns dict with: allowed, used, limit.
-    Fails open (allowed=True) on any Firestore error.
+    Returns dict with: allowed, used, limit (and unavailable on database errors).
     """
-    from google.cloud.firestore_v1 import Increment
     hour_key = datetime.now(timezone.utc).strftime('%Y-%m-%d-%H')
     try:
-        db = _get_db()
-        ref = db.collection('hourly_usage').document(user_id)
-        doc = ref.get()
-        count = int(((doc.to_dict() or {}) if doc.exists else {}).get(hour_key, 0))
-        if count >= limit:
-            return {'allowed': False, 'used': count, 'limit': limit}
-        ref.set({hour_key: Increment(1)}, merge=True)
-        return {'allowed': True, 'used': count + 1, 'limit': limit}
+        allowed, used = _consume_quota('hourly_usage', user_id, hour_key, limit)
+        return {'allowed': allowed, 'used': used, 'limit': limit}
     except Exception as e:
         logger.error("Error checking hourly rate for %s: %s", user_id, e)
-        return {'allowed': True, 'used': 0, 'limit': limit}
+        return {'allowed': False, 'used': None, 'limit': limit, 'unavailable': True}
+
+
+def _plan_gate(user_id: str, plan_key: str, prefix: str) -> dict:
+    tier = get_user_subscription(user_id)['tier']
+    limit = PLANS.get(tier, PLANS['free'])[plan_key]
+    if limit is None:
+        return {'allowed': True, 'used': None, 'limit': None, 'tier': tier, 'upgrade_required': False}
+    return _daily_gate(user_id, tier, f'{prefix}_{_today_utc()}', limit)
 
 
 def check_and_increment_overview_usage(user_id: str) -> dict:
@@ -171,29 +192,7 @@ def check_and_increment_overview_usage(user_id: str) -> dict:
     Free tier: 5/day. Pro/Elite: unlimited.
     Returns dict with: allowed, used, limit, tier, upgrade_required.
     """
-    from google.cloud.firestore_v1 import Increment
-    sub = get_user_subscription(user_id)
-    tier = sub['tier']
-    plan = PLANS.get(tier, PLANS['free'])
-    limit = plan['overview_daily_limit']
-
-    if limit is None:
-        return {'allowed': True, 'used': None, 'limit': None, 'tier': tier, 'upgrade_required': False}
-
-    today = _today_utc()
-    field = f'overview_{today}'
-    try:
-        db = _get_db()
-        ref = db.collection('daily_usage').document(user_id)
-        doc = ref.get()
-        used = int(((doc.to_dict() or {}) if doc.exists else {}).get(field, 0))
-        if used >= limit:
-            return {'allowed': False, 'used': used, 'limit': limit, 'tier': tier, 'upgrade_required': True}
-        ref.set({field: Increment(1)}, merge=True)
-        return {'allowed': True, 'used': used + 1, 'limit': limit, 'tier': tier, 'upgrade_required': False}
-    except Exception as e:
-        logger.error("Error checking overview usage for %s: %s", user_id, e)
-        return {'allowed': True, 'used': 0, 'limit': limit, 'tier': tier, 'upgrade_required': False}
+    return _plan_gate(user_id, 'overview_daily_limit', 'overview')
 
 
 def check_and_increment_analysis_usage(user_id: str) -> dict:
@@ -202,36 +201,11 @@ def check_and_increment_analysis_usage(user_id: str) -> dict:
     Free tier: 1/day. Pro/Elite: unlimited.
     Returns dict with: allowed, used, limit, tier, upgrade_required.
     """
-    from google.cloud.firestore_v1 import Increment
-    sub = get_user_subscription(user_id)
-    tier = sub['tier']
-    plan = PLANS.get(tier, PLANS['free'])
-    limit = plan['analysis_daily_limit']
-
-    if limit is None:
-        return {'allowed': True, 'used': None, 'limit': None, 'tier': tier, 'upgrade_required': False}
-
-    today = _today_utc()
-    field = f'analysis_{today}'
-    try:
-        db = _get_db()
-        ref = db.collection('daily_usage').document(user_id)
-        doc = ref.get()
-        used = int(((doc.to_dict() or {}) if doc.exists else {}).get(field, 0))
-        if used >= limit:
-            return {'allowed': False, 'used': used, 'limit': limit, 'tier': tier, 'upgrade_required': True}
-        ref.set({field: Increment(1)}, merge=True)
-        return {'allowed': True, 'used': used + 1, 'limit': limit, 'tier': tier, 'upgrade_required': False}
-    except Exception as e:
-        logger.error("Error checking analysis usage for %s: %s", user_id, e)
-        return {'allowed': True, 'used': 0, 'limit': limit, 'tier': tier, 'upgrade_required': False}
+    return _plan_gate(user_id, 'analysis_daily_limit', 'analysis')
 
 
 def check_ai_suite_access(user_id: str, endpoint: str = '') -> dict:
-    from google.cloud.firestore_v1 import Increment
-
-    sub = get_user_subscription(user_id)
-    tier = sub['tier']
+    tier = get_user_subscription(user_id)['tier']
 
     if PLANS.get(tier, PLANS['free'])['ai_suite']:
         return {'allowed': True, 'tier': tier, 'upgrade_required': False, 'is_free_use': False}
@@ -239,20 +213,8 @@ def check_ai_suite_access(user_id: str, endpoint: str = '') -> dict:
     if not endpoint:
         return {'allowed': False, 'tier': tier, 'upgrade_required': True, 'is_free_use': False}
 
-    today = _today_utc()
-    field = f'ai_suite_{endpoint}_{today}'
-    try:
-        db = _get_db()
-        ref = db.collection('daily_usage').document(user_id)
-        doc = ref.get()
-        used = int(((doc.to_dict() or {}) if doc.exists else {}).get(field, 0))
-        if used >= 1:
-            return {'allowed': False, 'tier': tier, 'upgrade_required': True, 'is_free_use': True}
-        ref.set({field: Increment(1)}, merge=True)
-        return {'allowed': True, 'tier': tier, 'upgrade_required': False, 'is_free_use': True}
-    except Exception as e:
-        logger.error("Error checking ai suite usage for %s/%s: %s", user_id, endpoint, e)
-        return {'allowed': True, 'tier': tier, 'upgrade_required': False, 'is_free_use': True}
+    gate = _daily_gate(user_id, tier, f'ai_suite_{endpoint}_{_today_utc()}', 1)
+    return {**gate, 'is_free_use': True}
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@ import { useAuth } from './auth';
 import { events, EVT } from './events';
 import { notify } from './notifications';
 import { usePrefs } from './prefs';
-import { disconnectSocket, getSocket, joinUserRoom, joinWatchlistUpdates, onWatchlistUpdated } from './socket';
+import { connectSocket, disconnectSocket, getSocket, joinUserRoom, joinWatchlistUpdates, onWatchlistUpdated } from './socket';
 import type { StockItem } from '../types/models';
 
 export interface WatchItem extends StockItem {
@@ -108,6 +108,7 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
         };
         sock.on('connect', join);
         if (sock.connected) join();
+        else connectSocket(() => currentUser.getIdToken());
         const off = onWatchlistUpdated((payload) => {
             if (!payload?.prices) return;
             setItems((prev) => {

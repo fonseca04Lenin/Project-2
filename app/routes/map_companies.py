@@ -1,9 +1,10 @@
 import logging
-import threading
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import Blueprint, jsonify
+
+from app.utils.rate_limit import rate_limit, TTLCache, CacheBusy
 
 logger = logging.getLogger(__name__)
 
@@ -95,23 +96,25 @@ MAJOR_COMPANY_SYMBOLS = [
 'PYPL','SQ','COIN','FIS','FISV','GPN','JKHY','AFRM','SOFI'
 ]
 
-# Cache for company locations (refresh every 24 hours)
-_company_locations_cache = {'data': None, 'timestamp': None}
-_cache_lock = threading.Lock()
+# Cache for company locations (refresh every 24 hours). Concurrent cold requests
+# share one fetch; a failed fetch is retried after 5 minutes.
+_company_locations_cache = TTLCache(ttl=86400, failure_ttl=300, wait_timeout=90)
 
 
 @map_companies_bp.route('/locations')
+@rate_limit('company-locations', 20)
 def get_company_locations():
     """Get locations of major publicly traded companies for the map feature."""
-    with _cache_lock:
-        cache_valid = (
-            _company_locations_cache['data'] is not None and
-            _company_locations_cache['timestamp'] is not None and
-            (datetime.now() - _company_locations_cache['timestamp']).total_seconds() < 86400
-        )
-        if cache_valid:
-            return jsonify(_company_locations_cache['data'])
+    try:
+        data = _company_locations_cache.get_or_load('locations', _fetch_company_locations)
+    except CacheBusy:
+        return jsonify({'error': 'Company locations are still loading, please try again shortly'}), 503
+    if data is None:
+        return jsonify({'companies': [], 'count': 0, 'error': 'Failed to fetch company locations'})
+    return jsonify(data)
 
+
+def _fetch_company_locations():
     try:
         import yfinance as yf
 
@@ -246,22 +249,16 @@ def get_company_locations():
         companies = [c for c in companies if 'lat' in c and 'lng' in c]
         companies.sort(key=lambda x: x.get('marketCap', 0), reverse=True)
 
-        with _cache_lock:
-            _company_locations_cache['data'] = {
-                'companies': companies,
-                'count': len(companies),
-                'timestamp': datetime.now().isoformat()
-            }
-            _company_locations_cache['timestamp'] = datetime.now()
-
         logger.info(f"Fetched {len(companies)} company locations, {len(failed)} failed")
 
-        return jsonify(_company_locations_cache['data'])
+        if not companies:
+            return None
+        return {
+            'companies': companies,
+            'count': len(companies),
+            'timestamp': datetime.now().isoformat()
+        }
 
     except Exception as e:
         logger.exception(f"Error fetching company locations: {e}")
-        return jsonify({
-            'companies': [],
-            'count': 0,
-            'error': 'Failed to fetch company locations'
-        })
+        return None

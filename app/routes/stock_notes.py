@@ -5,6 +5,7 @@ from flask import Blueprint, request, jsonify
 
 from app.services.services import authenticate_request
 from app.services.firebase_service import get_firestore_client
+from app.utils.validation import ValidationError, clean_text, normalize_symbol, MAX_STOCK_NOTE_LENGTH
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,9 @@ def get_note(symbol):
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    symbol = symbol.upper()
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return jsonify({'error': 'Invalid stock symbol format'}), 400
     db = get_firestore_client()
     if not db:
         return jsonify({'error': 'Database unavailable'}), 503
@@ -38,12 +41,17 @@ def upsert_note(symbol):
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    symbol = symbol.upper()
-    data = request.get_json()
-    if data is None or 'note' not in data:
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return jsonify({'error': 'Invalid stock symbol format'}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or 'note' not in data:
         return jsonify({'error': 'note field is required'}), 400
 
-    note = data.get('note', '').strip()
+    try:
+        note = clean_text(data['note'], 'Note', MAX_STOCK_NOTE_LENGTH)
+    except ValidationError as e:
+        return jsonify({'error': str(e)}), 400
 
     db = get_firestore_client()
     if not db:
@@ -66,7 +74,9 @@ def delete_note(symbol):
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    symbol = symbol.upper()
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return jsonify({'error': 'Invalid stock symbol format'}), 400
     db = get_firestore_client()
     if not db:
         return jsonify({'error': 'Database unavailable'}), 503

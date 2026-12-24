@@ -12,6 +12,7 @@ from app.services.services import (
     authenticate_request, yahoo_finance_api, company_info_service,
     get_stock_with_fallback, get_stock_alpaca_only, stock_symbol_index_service,
 )
+from app.utils.rate_limit import rate_limit, is_valid_symbol, invalid_symbol_response
 
 logger = logging.getLogger(__name__)
 
@@ -216,14 +217,15 @@ def _build_company_network_payload(symbol: str, stock_name: str, info: dict, com
 
 
 @stock_data_bp.route('/search', methods=['POST'])
+@rate_limit('quote-search', 60)
 def search_stock():
     from app.utils.validation import sanitize_stock_symbol, validate_stock_symbol
 
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not data or not isinstance(data, dict):
         return jsonify({'error': 'Invalid request data'}), 400
 
-    symbol = data.get('symbol', '').strip()
+    symbol = str(data.get('symbol') or '').strip()
 
     if not symbol:
         return jsonify({'error': 'Please enter a stock symbol'}), 400
@@ -352,6 +354,7 @@ def get_stock_data(symbol):
 
 
 @stock_data_bp.route('/search/stocks', methods=['GET'])
+@rate_limit('search-stocks', 120)
 def search_stocks():
     """Search stocks by name or symbol with caching and rate limiting protection"""
     from app.utils.validation import sanitize_search_query, validate_search_length
@@ -392,7 +395,7 @@ def search_stocks():
             'results': [],
             'query': query,
             'message': 'Search temporarily unavailable. Please try again in a moment.',
-            'error': str(e)
+            'error': 'Search failed'
         })
 
 
@@ -513,6 +516,7 @@ def search_ceo():
 
 
 @stock_data_bp.route('/search/companies', methods=['GET'])
+@rate_limit('search-companies', 120)
 def search_companies():
     """Search companies by name with enhanced results and rate limiting protection"""
     from app.utils.validation import sanitize_search_query, validate_search_length
@@ -557,12 +561,15 @@ def search_companies():
             'results': [],
             'query': query,
             'message': 'Company search temporarily unavailable. Please try again in a moment.',
-            'error': str(e)
+            'error': 'Search failed'
         })
 
 
 @stock_data_bp.route('/chart/<symbol>')
+@rate_limit('chart', 300)
 def get_chart_data(symbol):
+    if not is_valid_symbol(symbol):
+        return invalid_symbol_response()
     symbol = symbol.upper()
 
     time_range = request.args.get('range', '1M')
@@ -657,7 +664,10 @@ def get_chart_data(symbol):
 
 
 @stock_data_bp.route('/company/<symbol>')
+@rate_limit('company', 300)
 def get_company_info(symbol):
+    if not is_valid_symbol(symbol):
+        return invalid_symbol_response()
     symbol = symbol.upper()
     try:
         stock, api_used = _timed_price_lookup(symbol, 'company')
@@ -705,7 +715,10 @@ def get_company_info(symbol):
 
 
 @stock_data_bp.route('/company/<symbol>/network')
+@rate_limit('company-network', 60)
 def get_company_network(symbol):
+    if not is_valid_symbol(symbol):
+        return invalid_symbol_response()
     symbol = symbol.upper()
     try:
         stock, api_used = _timed_price_lookup(symbol, 'company network')

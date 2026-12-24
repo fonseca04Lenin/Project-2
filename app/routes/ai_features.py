@@ -6,6 +6,7 @@ from flask import Blueprint, request, jsonify
 from app.services.services import authenticate_request, ensure_watchlist_service, yahoo_finance_api
 from app.services.cache_service import cache_get, cache_set
 from app.services.ai_gateway import generate as ai_generate
+from app.utils.validation import normalize_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,11 @@ RULES:
 - For forward-looking statements, label confidence explicitly: (high confidence), (moderate confidence), or (low confidence).
 - Never invent, extrapolate, or hallucinate figures not present in the provided data.
 """
+
+
+def _limits_unavailable():
+    from app.services.subscription_service import LIMITS_UNAVAILABLE_MESSAGE
+    return jsonify({'error': LIMITS_UNAVAILABLE_MESSAGE}), 503
 
 
 def _parse_json(text: str, default):
@@ -74,6 +80,8 @@ def morning_brief():
 
     from app.services.subscription_service import check_ai_suite_access
     access = check_ai_suite_access(user.id, 'morning_brief')
+    if access.get('unavailable'):
+        return _limits_unavailable()
     if not access['allowed']:
         msg = ("You've used your free Morning Brief for today. Upgrade to Pro for unlimited access."
                if access.get('is_free_use') else
@@ -257,18 +265,21 @@ def thesis_builder():
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
+    body = request.get_json(silent=True)
+    symbol = normalize_symbol(body.get('symbol') if isinstance(body, dict) else None)
+    if not symbol:
+        return jsonify({'error': 'A valid symbol is required'}), 400
+
     from app.services.subscription_service import check_ai_suite_access
     access = check_ai_suite_access(user.id, 'thesis')
+    if access.get('unavailable'):
+        return _limits_unavailable()
     if not access['allowed']:
         msg = ("You've used your free Thesis Builder for today. Upgrade to Pro for unlimited access."
                if access.get('is_free_use') else
                "Upgrade to Pro to unlock unlimited Thesis Builder analyses.")
         return jsonify({'error': 'upgrade_required', 'message': msg, 'tier': access['tier']}), 403
 
-    body = request.get_json(silent=True) or {}
-    symbol = (body.get('symbol') or '').upper().strip()
-    if not symbol:
-        return jsonify({'error': 'symbol is required'}), 400
 
     try:
         import yfinance as yf
@@ -378,6 +389,8 @@ def health_score():
 
     from app.services.subscription_service import check_ai_suite_access
     access = check_ai_suite_access(user.id, 'health_score')
+    if access.get('unavailable'):
+        return _limits_unavailable()
     if not access['allowed']:
         msg = ("You've used your free Health Score for today. Upgrade to Pro for unlimited access."
                if access.get('is_free_use') else
@@ -545,6 +558,8 @@ def sector_rotation():
 
     from app.services.subscription_service import check_ai_suite_access
     access = check_ai_suite_access(user.id, 'sector_rotation')
+    if access.get('unavailable'):
+        return _limits_unavailable()
     if not access['allowed']:
         msg = ("You've used your free Sector Rotation for today. Upgrade to Pro for unlimited access."
                if access.get('is_free_use') else
@@ -675,17 +690,20 @@ def earnings_breakdown():
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
+    symbol = normalize_symbol(request.args.get('symbol'))
+    if not symbol:
+        return jsonify({'error': 'A valid symbol is required'}), 400
+
     from app.services.subscription_service import check_ai_suite_access
     access = check_ai_suite_access(user.id, 'earnings_breakdown')
+    if access.get('unavailable'):
+        return _limits_unavailable()
     if not access['allowed']:
         msg = ("You've used your free Earnings Breakdown for today. Upgrade to Pro for unlimited access."
                if access.get('is_free_use') else
                "Upgrade to Pro to unlock unlimited Earnings Breakdowns.")
         return jsonify({'error': 'upgrade_required', 'message': msg, 'tier': access['tier']}), 403
 
-    symbol = (request.args.get('symbol') or '').upper().strip()
-    if not symbol:
-        return jsonify({'error': 'symbol is required'}), 400
 
     cache_key = f'earnings_breakdown_{symbol}'
     ttl = 6 * 3600
@@ -815,6 +833,8 @@ def portfolio_guidance():
 
     from app.services.subscription_service import check_ai_suite_access
     access = check_ai_suite_access(user.id, 'portfolio_guidance')
+    if access.get('unavailable'):
+        return _limits_unavailable()
     if not access['allowed']:
         msg = ("You've used your free Portfolio Guidance for today. Upgrade to Pro for unlimited access."
                if access.get('is_free_use') else

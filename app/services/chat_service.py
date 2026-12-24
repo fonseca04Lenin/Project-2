@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Any
 
 from app.services.firebase_service import FirebaseService, get_firestore_client
 from app.services.stock import YahooFinanceAPI, NewsAPI, FinnhubAPI
+from app.utils.validation import normalize_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,182 @@ GROK_API_URL = 'https://api.x.ai/v1/responses'
 GROK_MODEL = 'grok-4-1-fast-reasoning'
 PROMPT_WATCHLIST_ITEMS = 25
 PRICE_TIMEOUT_SECONDS = 10
+
+# ---------------------------------------------------------------------------
+# Watchlist write authorization
+#
+# The model reads web pages and news, which can carry instructions. So a write
+# the model asks for only happens when the user's own message asked for it, or
+# says yes to a suggestion in the previous reply. This is checked here, in code.
+# ---------------------------------------------------------------------------
+
+_TYPOS = {
+    "nvdia": "nvidia", "mircosoft": "microsoft", "gogle": "google", "amazn": "amazon",
+    "tesle": "tesla", "aplpe": "apple", "neftlix": "netflix",
+}
+# Names people use that are not in the company's listed name
+_ALIASES = {
+    "GOOGL": ["google"], "GOOG": ["google"], "META": ["facebook"], "BRK.B": ["berkshire"],
+    "BRK-B": ["berkshire"], "KO": ["coke"], "F": ["ford"], "T": ["at&t"],
+}
+# Tickers that are also everyday words only count when typed in capitals or as $XYZ
+_WORD_TICKERS = frozenset("""a all am an any are as at be best big by can car cash cost do eat edit
+fast for fun go good has he hope i if in is it key life list live love low main man me my new next
+nice now of on one open or out pay play plus real run safe save see so stock tech the to true two
+up us very we well work you""".split())
+_GENERIC_NAME_WORDS = frozenset("""advanced american applied bank digital first general global
+international national new pacific the united western""".split())
+_NAME_SUFFIX = re.compile(
+    r"[\s,]+(common stock|ordinary shares|class [a-c]|inc|incorporated|corp|corporation|company|co|"
+    r"ltd|limited|plc|holdings?|group|sa|nv|ag|adr)\.?$")
+
+_POLITE = re.compile(r"^(?:(?:hey|hi|ok|okay|yes|yeah|sure|and|also|then|so|now|please|pls)[\s,]+)*")
+_QUESTION = re.compile(r"(?:should|shall|would it|what|why|how|when|where|which|who|is|are|was|"
+                       r"does|do|did|has|have|if|whether|tell me)\b")
+_REQUEST = re.compile(r"(?:can|could|will|would) you\b|(?:can|could|may) i\b|please\b")
+_NEGATION = re.compile(r"\b(?:don'?t|do not|never|not|without|no need)\b")
+_PRONOUN = r"(?:it|that|this|them|these|those|both)(?: one| ones| stock| stocks)?"
+_FILLER = r"(?:me|us|some|the|a|an|also|on|to|my|of|shares|stock)"
+_TAIL = (r"[\s,]*(?:(?:stock|shares|too|now|please|pls|thanks|as well|for me|"
+         r"(?:on|to|in) (?:my |the )?(?:watch ?list|list)|(?:and|&|,) *\$?[a-z.\-]+)[\s,]*)*[.!]*$")
+_ADD_ANYWHERE = re.compile(r"\badd\b")
+_ADD_NEAR = r"(?:get|want|gimme|give|need|grab|put|include|track|watch|follow|save|here|like)"
+_LIST_WORDS = re.compile(r"\b(?:watch ?list|my list)\b")
+_REMOVE_ANYWHERE = re.compile(
+    r"\b(?:remove|delete|unfollow|untrack|ditch|get rid of|stop (?:watching|tracking|following))\b|"
+    r"\btake\b.*\b(?:off|out)\b")
+_REMOVE_NEAR = r"(?:drop|clear|cut|lose)"
+_REMOVE_ALL = re.compile(
+    r"\b(?:(?:remove|delete|drop|clear) (?:all(?: of)?(?: (?:my|the))?(?: stocks?| them)?|everything)"
+    r"(?: (?:from|in|on|off) (?:my |the )?(?:watch ?list|list))?|clear (?:my |the )?watch ?list)"
+    r"(?: please)?[.!]*$")
+_YES = re.compile(r"\b(?:yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|please do|sounds good|"
+                  r"confirm(?:ed)?|absolutely|definitely|of course)\b")
+_AFFIRM_WORDS = frozenset("""yes yeah yep yup sure ok okay please pls do it that this them these those
+one ones both all go ahead sounds good great confirm confirmed absolutely definitely of course add
+remove delete for me thanks thank you to from my the watchlist watch list now too and lets let's""".split())
+_OFFER = re.compile(r"would you like|do you want|want me to|shall i|should i|i can\b|i could\b|\?\s*$")
+_SUGGESTION = re.compile(r"would you like|do you want|want me to|shall i|should i|recommend|suggest|consider|worth")
+
+
+def _normalize_text(text: str) -> str:
+    text = (text or "").replace("\u2019", "'")
+    for typo, fixed in _TYPOS.items():
+        text = re.sub(rf"\b{typo}\b", fixed, text, flags=re.IGNORECASE)
+    return text
+
+
+def _target_pattern(symbol: str, names: List[str]):
+    """Returns a function giving the text with every mention of the stock marked."""
+    patterns = []
+    ticker = r"[.\- ]?".join(re.escape(part) for part in re.split(r"[.\-]", symbol.lstrip("^")))
+    word_like = len(symbol) == 1 or symbol.lower() in _WORD_TICKERS
+    boundary = r"(?<![A-Za-z0-9&']){}(?![A-Za-z0-9&])"
+    if word_like:
+        patterns.append((boundary.format(r"\$?" + ticker), 0))  # capitals only
+        patterns.append((boundary.format(r"\$" + ticker), re.IGNORECASE))
+    else:
+        patterns.append((boundary.format(r"\$?" + ticker), re.IGNORECASE))
+
+    terms = list(_ALIASES.get(symbol, []))
+    for name in names:
+        name = (name or "").lower().strip()
+        while _NAME_SUFFIX.search(name):
+            name = _NAME_SUFFIX.sub("", name)
+        name = re.sub(r"^the |\.com$", "", name).strip()
+        if len(name) < 3 or name in _WORD_TICKERS:
+            continue
+        terms.append(name)
+        first = name.split()[0].strip(",.")
+        if len(first) >= 4 and first not in _GENERIC_NAME_WORDS and first not in _WORD_TICKERS:
+            terms.append(first)
+    patterns += [(boundary.format(re.escape(t)), re.IGNORECASE) for t in sorted(terms, key=len, reverse=True)]
+
+    def mark(text: str) -> str:
+        for pattern, flags in patterns:
+            text = re.sub(pattern, "\x00", text, flags=flags)
+        return text.lower()
+
+    return mark
+
+
+def _message_requests(action: str, mark, message: str, earlier: List[str]) -> bool:
+    """True if a clause of the user's message asks for this add or remove."""
+    marked = mark(_normalize_text(message))
+    named = "\x00" in marked
+    referenced = named or any("\x00" in mark(text) for text in earlier)
+    anywhere, near = (_ADD_ANYWHERE, _ADD_NEAR) if action == "add" else (_REMOVE_ANYWHERE, _REMOVE_NEAR)
+
+    for clause in re.split(r"(?<=[.!?;])\s+|\n|\bbut\b|\bthen\b", marked):
+        clause = _POLITE.sub("", clause.strip())
+        # Whatever follows these is what the user does not want
+        clause = re.split(r"\b(?:instead of|rather than|except)\b", clause)[0].strip()
+        if not clause or _NEGATION.search(clause) or _QUESTION.match(clause):
+            continue
+        if clause.endswith("?") and not _REQUEST.match(clause):
+            continue
+        if action == "remove" and _REMOVE_ALL.search(clause):
+            return True
+
+        verb = anywhere.search(clause) or (
+            re.search(rf"\b{near}\b(?: {_FILLER})*(?: \$?[a-z.\-]+ *(?:,|and|&))* *\$?\x00{_TAIL}", clause)
+            or (_LIST_WORDS.search(clause) and re.search(rf"\b{near}\b", clause)))
+        if verb:
+            if "\x00" in clause:
+                return True
+            # "add it": the stock was named elsewhere
+            if referenced and re.search(rf"\b{_PRONOUN}\b", clause):
+                return True
+
+        # A message that is only the ticker or name means "add it"
+        if action == "add" and "\x00" in clause:
+            rest = re.sub(r"\x00|\$|\b(?:please|pls|here|now|too|also|and|stock|thanks)\b|[\s,&.!]", "", clause)
+            if not rest:
+                return True
+    return False
+
+
+def _user_affirms(action: str, mark, message: str, previous_reply: str) -> bool:
+    """True for "yes" to an offer, in the previous reply, to do this to this stock."""
+    text = _normalize_text(message).lower().strip()
+    words = re.findall(r"[a-z']+", mark(text).replace("\x00", " "))
+    if not words or any(w not in _AFFIRM_WORDS for w in words) or _NEGATION.search(text):
+        return False
+    if not (_YES.search(text) or re.search(rf"\b(?:add|remove|delete)\b|^{_PRONOUN}\b", text)):
+        return False
+    wants_remove = re.search(r"\b(?:remove|delete)\b", text)
+    if (action == "add" and wants_remove) or (action == "remove" and "add" in words):
+        return False
+
+    reply = mark(_normalize_text(previous_reply))
+    verb = r"\b(?:add(?:ing)?)\b" if action == "add" else r"\b(?:remov|delet|drop|tak)"
+    for sentence in re.split(r"(?<=[.!?])\s+|\n", reply):
+        if _OFFER.search(sentence) and re.search(verb, sentence):
+            if "\x00" in sentence or ("\x00" in reply and re.search(rf"\b(?:{_PRONOUN}|any|all)\b", sentence)):
+                return True
+    return False
+
+
+def is_write_requested(action: str, symbol: str, names: List[str], message: str,
+                       history: List[Dict] = None) -> bool:
+    """
+    Whether the user asked for `action` ('add' or 'remove') on this stock.
+    `names` must come from our own data, never from unchecked model arguments.
+    """
+    if not isinstance(message, str) or not symbol:
+        return False
+    history = history or []
+    previous = {}
+    for entry in history:
+        previous[entry.get("role")] = str(entry.get("content") or "")
+    reply, asked = previous.get("assistant", ""), previous.get("user", "")
+    mark = _target_pattern(symbol.upper(), names)
+
+    # What "it" may point back to: the last question, or a stock the last reply suggested
+    earlier = [asked] + ([reply] if _SUGGESTION.search(reply.lower()) else [])
+    return (_message_requests(action, mark, message, earlier)
+            or _user_affirms(action, mark, message, reply))
+
 
 def serialize_datetime(obj):
     """Helper function to serialize datetime objects for JSON"""
@@ -317,6 +494,13 @@ class ChatService:
     def delete_thread(self, user_id: str, thread_id: str):
         self._thread_ref(user_id, thread_id).delete()
 
+    def clear_history(self, user_id: str):
+        """Deletes all of a user's chats. Firestore keeps subcollections when a parent goes."""
+        parent = self.firestore_client.collection('chat_conversations').document(user_id)
+        for doc in parent.collection('threads').stream():
+            doc.reference.delete()
+        parent.delete()
+
     def rename_thread(self, user_id: str, thread_id: str, title: str):
         self._thread_ref(user_id, thread_id).update({'title': title})
 
@@ -547,12 +731,29 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
             warning = f"\nWARNING: {result['warning']}" if result.get("warning") else ""
             return (f"SUCCESS: {message}.{warning}\nDATA: {payload}\n"
                     "Answer from this data. null means unknown: say so, never guess a number.")
+        elif result.get("needs_confirmation"):
+            return (f"NOT DONE: nothing was changed, because the user did not ask for this. "
+                    f"Do not say it was done. If it is relevant, ask exactly: '{result['message']}'")
         else:
             error_msg = result.get("message", result.get("error", "Unknown error"))
             return f"FAILED: {error_msg}. Tell the user this exact error."
     
-    def _execute_function(self, function_name: str, arguments: Dict, user_id: str) -> Dict:
-        """Execute a function called by the AI"""
+    def _refuse_write(self, action: str, symbol: str) -> Dict:
+        logger.warning("Blocked watchlist %s of %s: the user's message did not ask for it", action, symbol)
+        where = 'to' if action == 'add' else 'from'
+        return {
+            "success": False,
+            "data": None,
+            "needs_confirmation": True,
+            "message": f"Would you like me to {action} {symbol} {where} your watchlist?",
+        }
+
+    def _execute_function(self, function_name: str, arguments: Dict, user_id: str,
+                          message: str = None, history: List[Dict] = None) -> Dict:
+        """
+        Execute a function called by the AI. `message` and `history` are the user's
+        own words and the earlier turns; without them nothing is written.
+        """
         try:
             # Validate function name
             if not function_name or not function_name.strip():
@@ -871,6 +1072,10 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                         "message": "Please provide either a stock symbol (e.g., WMT) or a company name (e.g., Walmart)."
                     }
                 
+                symbol = normalize_symbol(symbol)
+                if not symbol:
+                    return {"success": False, "data": None, "message": "That is not a valid stock symbol."}
+
                 # Get current stock price to set as original_price
                 logger.info(f"Fetching stock data for {symbol}...")
                 stock_data = self.stock_api.get_real_time_data(symbol)
@@ -889,6 +1094,13 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                 
                 logger.info(f"Stock data received: name={company_name}, price={current_price}")
                 
+                # A company_name is only trusted when the symbol was looked up from it
+                names = [company_name]
+                if not arguments.get("symbol", "").strip():
+                    names.append(company_name_input)
+                if not is_write_requested("add", symbol, names, message, history):
+                    return self._refuse_write("add", symbol)
+
                 # Add stock to watchlist
                 try:
                     logger.info(f"Calling watchlist_service.add_stock for {symbol}...")
@@ -924,7 +1136,7 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                     return {
                         "success": False,
                         "data": None,
-                        "message": f"FAILED: Error adding {symbol} to watchlist: {str(e)}"
+                        "message": f"FAILED: Error adding {symbol} to watchlist"
                     }
             
             elif function_name == "remove_stock_from_watchlist":
@@ -970,6 +1182,15 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                         "message": "FAILED: Please provide either a stock symbol or a company name."
                     }
                 
+                symbol = normalize_symbol(symbol) or symbol
+                item = watchlist_service.get_stock(user_id, symbol)
+                stored = item.get('company_name') if isinstance(item, dict) else None
+                names = [stored if isinstance(stored, str) else None]
+                if not arguments.get("symbol", "").strip():
+                    names.append(company_name_input)
+                if not is_write_requested("remove", symbol, names, message, history):
+                    return self._refuse_write("remove", symbol)
+
                 # Remove stock from watchlist
                 try:
                     logger.info(f"Calling watchlist_service.remove_stock for {symbol}...")
@@ -1001,7 +1222,7 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                     return {
                         "success": False,
                         "data": None,
-                        "message": f"Error removing {symbol} from watchlist: {str(e)}"
+                        "message": f"Error removing {symbol} from watchlist"
                     }
             
             else:
@@ -1016,7 +1237,7 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
             return {
                 "success": False,
                 "data": None,
-                "message": f"Error executing function: {str(e)}"
+                "message": "Something went wrong while doing that"
             }
     
     def process_message(self, user_id: str, message: str, thread_id: str = None) -> Dict[str, Any]:
@@ -1076,7 +1297,7 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                 logger.error(f"Traceback: {traceback.format_exc()}")
                 return {
                     "success": False,
-                    "error": f"AI service error: {str(e)[:200]}",
+                    "error": "AI service error",
                     "response": "I'm having trouble connecting right now. Please try again in a moment."
                 }
 
@@ -1096,7 +1317,8 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
                         function_args = {}
 
                     logger.info(f"Executing function: {function_name} with args: {function_args}")
-                    result = self._execute_function(function_name, function_args, user_id)
+                    result = self._execute_function(function_name, function_args, user_id,
+                                                    message, context.get('recent_conversation'))
                     serialized_result = serialize_datetime(result)
                     formatted_content = self._format_function_result(serialized_result, function_name)
 
@@ -1141,8 +1363,8 @@ INSTRUCTIONS: Present this as a personalized portfolio analysis. Say things like
             logger.error(f"Error processing message: {e}", exc_info=True)
             return {
                 "success": False,
-                "error": str(e),
-                "response": f"I'm sorry, I encountered an error processing your message: {str(e)}. Please try again."
+                "error": "Could not process your message",
+                "response": "I'm sorry, I encountered an error processing your message. Please try again."
             }
 
     # -----------------------------------------------------------------------
@@ -1388,7 +1610,7 @@ The analysis should be based on the most recent data you have when the user requ
 
         except Exception as e:
             logger.error("_call_grok_api_stream error: %s", e)
-            yield f"\n[Stream interrupted: {str(e)[:80]}]"
+            yield "\n[Stream interrupted. Please try again.]"
 
     def process_message_stream(self, user_id: str, message: str, thread_id: str = None):
         """
@@ -1443,7 +1665,8 @@ The analysis should be based on the most recent data you have when the user requ
                         function_args = json.loads(tc['function']['arguments'])
                     except Exception:
                         function_args = {}
-                    result = self._execute_function(function_name, function_args, user_id)
+                    result = self._execute_function(function_name, function_args, user_id,
+                                                    message, context.get('recent_conversation'))
                     serialized_result = serialize_datetime(result)
                     formatted_content = self._format_function_result(serialized_result, function_name)
                     tool_result_messages.append({
@@ -1597,7 +1820,7 @@ Format your response as JSON (and ONLY JSON, no other text):
 
             return {
                 "success": False,
-                "error": f"Analysis failed: {str(e)[:100]}"
+                "error": "Analysis failed"
             }
 
     def generate_simple_response(self, prompt: str) -> str:

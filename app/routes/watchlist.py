@@ -4,6 +4,10 @@ from datetime import datetime
 from flask import Blueprint, request, jsonify, Response
 
 from app.utils.timeouts import run_with_timeout, LookupTimeout
+from app.utils.validation import (
+    ValidationError, normalize_symbol, validate_watchlist_fields,
+    MAX_BATCH_UPDATES, WATCHLIST_EDITABLE_FIELDS,
+)
 
 from app.services.services import (
     authenticate_request, ensure_watchlist_service, rate_limiter,
@@ -14,6 +18,15 @@ from app.services.services import (
 logger = logging.getLogger(__name__)
 
 watchlist_bp = Blueprint('watchlist', __name__, url_prefix='/api/watchlist')
+
+
+def _bad_request(message):
+    return jsonify({'error': message}), 400
+
+
+def _unavailable():
+    logger.exception("Watchlist service unavailable")
+    return jsonify({'error': 'Watchlist service unavailable'}), 503
 
 
 @watchlist_bp.route('', methods=['GET', 'OPTIONS'])
@@ -90,25 +103,20 @@ def add_to_watchlist():
         logger.warning("Rate limit exceeded for user: %s", user.id)
         return jsonify({'error': 'Rate limit exceeded. Please try again later.'}), 429
 
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get('symbol'):
+        return _bad_request('Please provide a stock symbol')
 
-    from app.utils.validation import sanitize_stock_symbol, validate_stock_symbol
-
-    symbol = sanitize_stock_symbol(data.get('symbol', ''))
-
+    symbol = normalize_symbol(data['symbol'])
     if not symbol:
-        return jsonify({'error': 'Please provide a stock symbol'}), 400
+        return _bad_request('Invalid stock symbol format')
 
-    if not validate_stock_symbol(symbol):
-        return jsonify({'error': 'Invalid stock symbol format'}), 400
-
-    category = data.get('category', 'General')
-    notes = data.get('notes', '')
-    priority = data.get('priority', 'medium')
-    target_price = data.get('target_price')
-    stop_loss = data.get('stop_loss')
-    alert_enabled = data.get('alert_enabled', True)
-    company_name = data.get('company_name', symbol)
+    fields = {k: data[k] for k in WATCHLIST_EDITABLE_FIELDS if data.get(k) not in (None, '')}
+    try:
+        fields = validate_watchlist_fields(fields) if fields else {}
+    except ValidationError as e:
+        return _bad_request(str(e))
+    company_name = fields.pop('company_name', symbol)
 
     try:
         logger.info("POST watchlist request - User: %s, Symbol: %s, Company: %s", user.id, symbol, company_name)
@@ -125,7 +133,7 @@ def add_to_watchlist():
                 return jsonify({'error': f'Stock "{symbol}" not available via Alpaca API. Please check the symbol or try again later.'}), 404
         except Exception as price_error:
             logger.error("Error getting current price for %s from Alpaca: %s", symbol, price_error)
-            return jsonify({'error': f'Failed to fetch stock data from Alpaca API: {str(price_error)}'}), 500
+            return jsonify({'error': f'Failed to fetch stock data for {symbol}. Please try again later.'}), 500
 
         service = ensure_watchlist_service()
 
@@ -134,12 +142,7 @@ def add_to_watchlist():
             symbol,
             company_name,
             current_price=current_price,
-            category=category,
-            notes=notes,
-            priority=priority,
-            target_price=target_price,
-            stop_loss=stop_loss,
-            alert_enabled=alert_enabled
+            **fields
         )
 
         if result['success']:
@@ -164,8 +167,8 @@ def remove_from_watchlist(symbol):
         service = ensure_watchlist_service()
         symbol = symbol.upper()
         result = service.remove_stock(user.id, symbol)
-    except RuntimeError as e:
-        return jsonify({'error': str(e)}), 503
+    except RuntimeError:
+        return _unavailable()
 
     if result['success']:
         return jsonify({'message': result['message']})
@@ -180,16 +183,23 @@ def update_watchlist_stock(symbol):
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return _bad_request('Invalid stock symbol format')
+
+    data = request.get_json(silent=True)
+    if isinstance(data, dict):
+        data.pop('symbol', None)
+    try:
+        updates = validate_watchlist_fields(data)
+    except ValidationError as e:
+        return _bad_request(str(e))
+
     try:
         service = ensure_watchlist_service()
-        symbol = symbol.upper()
-        data = request.get_json()
-
-        data.pop('symbol', None)
-
-        result = service.update_stock(user.id, symbol, **data)
-    except RuntimeError as e:
-        return jsonify({'error': str(e)}), 503
+        result = service.update_stock(user.id, symbol, **updates)
+    except RuntimeError:
+        return _unavailable()
 
     if result['success']:
         return jsonify({
@@ -207,19 +217,24 @@ def update_watchlist_notes(symbol):
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    symbol = symbol.upper()
-    data = request.get_json()
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return _bad_request('Invalid stock symbol format')
+    data = request.get_json(silent=True)
 
-    if not data or 'notes' not in data:
+    if not isinstance(data, dict) or 'notes' not in data:
         return jsonify({'error': 'Notes field is required'}), 400
 
-    notes = data.get('notes', '').strip()
+    try:
+        notes = validate_watchlist_fields({'notes': data['notes']})['notes']
+    except ValidationError as e:
+        return _bad_request(str(e))
 
     try:
         service = ensure_watchlist_service()
         result = service.update_stock(user.id, symbol, notes=notes)
-    except RuntimeError as e:
-        return jsonify({'error': str(e)}), 503
+    except RuntimeError:
+        return _unavailable()
 
     if result['success']:
         return jsonify({
@@ -240,8 +255,8 @@ def get_watchlist_categories():
     try:
         service = ensure_watchlist_service()
         categories = service.get_categories(user.id)
-    except RuntimeError as e:
-        return jsonify({'error': str(e)}), 503
+    except RuntimeError:
+        return _unavailable()
     return jsonify({'categories': categories})
 
 
@@ -255,8 +270,8 @@ def get_watchlist_stats():
     try:
         service = ensure_watchlist_service()
         stats = service.get_watchlist_stats(user.id)
-    except RuntimeError as e:
-        return jsonify({'error': str(e)}), 503
+    except RuntimeError:
+        return _unavailable()
     return jsonify(stats)
 
 
@@ -270,8 +285,8 @@ def clear_watchlist():
     try:
         service = ensure_watchlist_service()
         result = service.clear_watchlist(user.id)
-    except RuntimeError as e:
-        return jsonify({'error': str(e)}), 503
+    except RuntimeError:
+        return _unavailable()
 
     if result['success']:
         return jsonify({'message': result['message']})
@@ -286,16 +301,27 @@ def batch_update_watchlist():
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    data = request.get_json()
-    if not data or 'updates' not in data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('updates'), dict) or not data['updates']:
         return jsonify({'error': 'Updates data required'}), 400
+    if len(data['updates']) > MAX_BATCH_UPDATES:
+        return _bad_request(f'Too many updates (max {MAX_BATCH_UPDATES})')
 
-    updates = data['updates']
+    updates = {}
+    try:
+        for raw_symbol, fields in data['updates'].items():
+            symbol = normalize_symbol(raw_symbol)
+            if not symbol:
+                raise ValidationError('Invalid stock symbol format')
+            updates[symbol] = validate_watchlist_fields(fields)
+    except ValidationError as e:
+        return _bad_request(str(e))
+
     try:
         service = ensure_watchlist_service()
         result = service.batch_update(user.id, updates)
-    except RuntimeError as e:
-        return jsonify({'error': str(e)}), 503
+    except RuntimeError:
+        return _unavailable()
 
     if result['success']:
         return jsonify({'message': result['message']})
@@ -310,7 +336,9 @@ def get_watchlist_stock_details(symbol):
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    symbol = symbol.upper()
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return _bad_request('Invalid stock symbol format')
 
     try:
         logger.info("Getting watchlist details for symbol: %s, user: %s", symbol, user.id)
@@ -318,8 +346,8 @@ def get_watchlist_stock_details(symbol):
         try:
             service = ensure_watchlist_service()
             watchlist_item = service.get_stock(user.id, symbol)
-        except RuntimeError as e:
-            return jsonify({'error': str(e)}), 503
+        except RuntimeError:
+            return _unavailable()
         if not watchlist_item:
             logger.warning("Stock %s not found in watchlist for user %s", symbol, user.id)
             return jsonify({'error': f'Stock "{symbol}" not found in watchlist'}), 404

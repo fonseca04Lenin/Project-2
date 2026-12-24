@@ -1,21 +1,31 @@
 import logging
+import re
 
 from flask import Blueprint, request, jsonify, session
 from flask_login import login_user, logout_user, current_user
 from app.services.firebase_service import FirebaseService
 from app.extensions import login_manager
+from app.utils.rate_limit import rate_limit
 
 logger = logging.getLogger(__name__)
 
 auth = Blueprint('auth', __name__)
+
+_USERNAME_RE = re.compile(r'[A-Za-z0-9_-]+')
+
+
+def _json_body() -> dict:
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
 
 @login_manager.user_loader
 def load_user(user_id):
     return FirebaseService.get_user_by_id(user_id)
 
 @auth.route('/api/auth/register', methods=['POST'])
+@rate_limit('auth-register', 30)
 def register():
-    data = request.get_json()
+    data = _json_body()
     name = data.get('name')
     email = data.get('email')
     id_token = data.get('idToken')
@@ -44,12 +54,14 @@ def register():
         # No fallback registration - Firebase token required
         return jsonify({'error': 'Firebase authentication token required. Please use the frontend registration form.'}), 400
     except Exception as e:
-        return jsonify({'error': str(e)}), 400
+        logger.error("Registration error: %s", e)
+        return jsonify({'error': 'Registration failed. Please try again.'}), 400
 
 @auth.route('/api/auth/login', methods=['POST'])
+@rate_limit('auth-login', 30)
 def login():
     try:
-        data = request.get_json()
+        data = _json_body()
         if not data:
             return jsonify({'error': 'Invalid request data'}), 400
         
@@ -110,15 +122,17 @@ def logout():
     return jsonify({'message': 'Logout successful'})
 
 @auth.route('/api/auth/set-username', methods=['POST'])
+@rate_limit('auth-username', 30)
 def set_username():
     """Set username for Google Sign-In users"""
     try:
-        data = request.get_json()
+        data = _json_body()
         if not data:
             return jsonify({'error': 'Invalid request data'}), 400
         
         id_token = data.get('idToken')
-        username = data.get('username', '').strip()
+        username = data.get('username')
+        username = username.strip() if isinstance(username, str) else ''
         
         if not id_token:
             return jsonify({'error': 'Authentication token required'}), 400
@@ -131,6 +145,9 @@ def set_username():
         
         if len(username) > 20:
             return jsonify({'error': 'Username must be less than 20 characters'}), 400
+
+        if not _USERNAME_RE.fullmatch(username):
+            return jsonify({'error': 'Username can only use letters, numbers, underscores and hyphens'}), 400
         
         # Verify the token and get user
         user = FirebaseService.authenticate_with_token(id_token)

@@ -17,25 +17,22 @@ from app.services.services import (
     authenticate_request, ensure_watchlist_service,
     yahoo_finance_api, finnhub_api,
 )
+from app.utils.rate_limit import (
+    rate_limit, TTLCache, CacheBusy, is_valid_symbol, invalid_symbol_response,
+)
 
 logger = logging.getLogger(__name__)
 
 market_bp = Blueprint('market', __name__, url_prefix='/api')
 
-# Cache for market data (10 minute TTL)
-_market_data_cache = {
-    'top_movers': {'data': None, 'timestamp': None},
-    'sector_performance': {'data': None, 'timestamp': None}
-}
-_CACHE_TTL_SECONDS = 600
+# Cache for market data (10 minute TTL). Concurrent misses share one upstream call.
+_market_data_cache = TTLCache(ttl=600)
+_analysis_cache = TTLCache(ttl=900, failure_ttl=120)
+_screener_cache = TTLCache(ttl=300)
+_earnings_cache = TTLCache(ttl=600)
+_top_performer_cache = TTLCache(ttl=3600, max_entries=50)
 
-
-def _is_cache_valid(cache_key):
-    cache = _market_data_cache.get(cache_key, {})
-    if cache.get('data') is None or cache.get('timestamp') is None:
-        return False
-    age = (datetime.now() - cache['timestamp']).total_seconds()
-    return age < _CACHE_TTL_SECONDS
+_MAX_SECTOR_SYMBOLS = 200
 
 
 def generate_ai_reasons_for_movers(movers):
@@ -80,10 +77,10 @@ SYMBOL: reason
 
 def get_real_top_movers():
     """Fetch real top movers using batch download (FAST)"""
-    if _is_cache_valid('top_movers'):
-        logger.debug("Using cached top movers data")
-        return _market_data_cache['top_movers']['data']
+    return _market_data_cache.get_or_load('top_movers', _load_top_movers) or []
 
+
+def _load_top_movers():
     try:
         import yfinance as yf
 
@@ -127,25 +124,24 @@ def get_real_top_movers():
         result = top_movers[:5]
 
         if not result:
-            return []
+            return None
         result = generate_ai_reasons_for_movers(result)
 
-        _market_data_cache['top_movers'] = {'data': result, 'timestamp': datetime.now()}
         logger.info("Cached top movers: %s", [m['symbol'] for m in result])
 
         return result
 
     except Exception as e:
         logger.error("Error fetching top movers: %s", e)
-        return []
+        return None
 
 
 def get_real_sector_performance():
     """Fetch real sector performance using batch download (FAST)"""
-    if _is_cache_valid('sector_performance'):
-        logger.debug("Using cached sector performance data")
-        return _market_data_cache['sector_performance']['data']
+    return _market_data_cache.get_or_load('sector_performance', _load_sector_performance) or []
 
+
+def _load_sector_performance():
     try:
         import yfinance as yf
 
@@ -183,15 +179,14 @@ def get_real_sector_performance():
         sector_performance.sort(key=lambda x: x['change'], reverse=True)
 
         if not sector_performance:
-            return []
-        _market_data_cache['sector_performance'] = {'data': sector_performance, 'timestamp': datetime.now()}
+            return None
         logger.info("Cached sector performance: %s sectors", len(sector_performance))
 
         return sector_performance
 
     except Exception as e:
         logger.error("Error fetching sector performance: %s", e)
-        return []
+        return None
 
 
 @market_bp.route('/market-status')
@@ -233,9 +228,8 @@ def market_status():
         }), 500
 
 
-@market_bp.route('/market/analysis')
-def get_market_analysis():
-    """Get AI-generated market analysis with trends and insights"""
+def _generate_market_analysis():
+    """Ask Grok for the market write-up. Returns the response payload, or None on failure."""
     top_movers = get_real_top_movers()
     sector_performance = get_real_sector_performance()
 
@@ -316,23 +310,47 @@ RULES:
             analysis_text = re.sub(r'\bundefined\b', '', analysis_text, flags=re.IGNORECASE)
             analysis_text = re.sub(r' {2,}', ' ', analysis_text).strip()
 
-        return jsonify({
+        if not analysis_text:
+            return None
+        return {
             'analysis': analysis_text,
             'data': market_data,
             'generated_at': datetime.now().isoformat()
-        })
+        }
 
     except Exception as e:
-        logger.error("Error generating AI market analysis: %s", e)
-        return jsonify({
-            'analysis': None,
-            'data': market_data,
-            'generated_at': datetime.now().isoformat(),
-            'fallback': True
-        })
+        # Type only: request errors can carry credentials or response bodies
+        logger.error("Error generating AI market analysis: %s", type(e).__name__)
+        return None
+
+
+@market_bp.route('/market/analysis')
+@rate_limit('market-analysis', 30)
+def get_market_analysis():
+    """Get AI-generated market analysis with trends and insights"""
+    try:
+        payload = _analysis_cache.get_or_load('analysis', _generate_market_analysis)
+    except CacheBusy:
+        payload = None
+    if payload:
+        return jsonify(payload)
+
+    try:
+        top_movers = get_real_top_movers()
+        sector_performance = get_real_sector_performance()
+    except CacheBusy:
+        top_movers, sector_performance = [], []
+
+    return jsonify({
+        'analysis': None,
+        'data': {'topMovers': top_movers, 'upcomingEvents': [], 'sectorPerformance': sector_performance},
+        'generated_at': datetime.now().isoformat(),
+        'fallback': True
+    })
 
 
 @market_bp.route('/market/top-performer', methods=['GET'])
+@rate_limit('top-performer', 10)
 def get_top_performer_by_date():
     """Return the top performing stock for a specific date within a universe."""
     try:
@@ -346,6 +364,10 @@ def get_top_performer_by_date():
 
         if not date_str:
             return jsonify({'error': 'date is required (YYYY-MM-DD)'}), 400
+        try:
+            date_str = datetime.strptime(date_str, '%Y-%m-%d').strftime('%Y-%m-%d')
+        except ValueError:
+            return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
 
         symbols = []
         universe_used = universe
@@ -358,7 +380,8 @@ def get_top_performer_by_date():
                 service = ensure_watchlist_service()
                 wl = service.get_watchlist(user.id, limit=500)
             except RuntimeError as e:
-                return jsonify({'error': str(e)}), 503
+                logger.error("Watchlist service unavailable: %s", e)
+                return jsonify({'error': 'Watchlist service unavailable'}), 503
             symbols = [item.get('symbol') or item.get('id') for item in wl if item.get('symbol') or item.get('id')]
             symbols = [s.upper() for s in symbols if isinstance(s, str) and len(s) > 0]
         elif universe == 'sp500':
@@ -375,22 +398,30 @@ def get_top_performer_by_date():
         if not symbols:
             return jsonify({'error': f'No symbols found for universe {universe_used}'}), 404
 
-        best_symbol = None
-        best_change = None
+        def find_best():
+            best_symbol = None
+            best_change = None
+            evaluated = 0
+            for symbol in symbols:
+                try:
+                    change_pct = yahoo_finance_api.get_day_change_percent(symbol, date_str)
+                    evaluated += 1
+                    if best_change is None or change_pct > best_change:
+                        best_change = change_pct
+                        best_symbol = symbol
+                except Exception:
+                    continue
+            return (best_symbol, best_change, evaluated) if best_symbol else None
 
-        evaluated = 0
-        for symbol in symbols:
-            try:
-                change_pct = yahoo_finance_api.get_day_change_percent(symbol, date_str)
-                evaluated += 1
-                if best_change is None or change_pct > best_change:
-                    best_change = change_pct
-                    best_symbol = symbol
-            except Exception:
-                continue
+        # The S&P 500 scan is public and costs hundreds of lookups, so share and cache it
+        if universe == 'sp500':
+            best = _top_performer_cache.get_or_load((date_str, len(symbols)), find_best)
+        else:
+            best = find_best()
 
-        if best_symbol is None:
+        if best is None:
             return jsonify({'error': 'Could not compute top performer for requested date'}), 502
+        best_symbol, best_change, evaluated = best
 
         return jsonify({
             'date': date_str,
@@ -400,15 +431,23 @@ def get_top_performer_by_date():
             'evaluated_count': evaluated,
             'source': 'Yahoo Finance via yfinance'
         })
-    except Exception as e:
-        return jsonify({'error': f'Failed to compute top performer: {str(e)}'}), 500
+    except CacheBusy:
+        return jsonify({'error': 'Still computing, please try again shortly'}), 503
+    except Exception:
+        logger.exception("Failed to compute top performer")
+        return jsonify({'error': 'Failed to compute top performer'}), 500
+
+
+def _get_earnings_raw():
+    return _earnings_cache.get_or_load('earnings', lambda: finnhub_api.get_earnings_calendar() or None) or []
 
 
 @market_bp.route('/market/earnings')
+@rate_limit('earnings', 60)
 def get_earnings_calendar():
     """Get upcoming earnings dates from Finnhub API"""
     try:
-        earnings_raw = finnhub_api.get_earnings_calendar()
+        earnings_raw = _get_earnings_raw()
 
         earnings_data = []
         for item in earnings_raw:
@@ -433,8 +472,11 @@ def get_earnings_calendar():
 
 
 @market_bp.route('/market/insider-trading/<symbol>')
+@rate_limit('insider-trading', 60)
 def get_insider_trading(symbol):
     """Get recent insider trading data for a symbol from Finnhub API"""
+    if not is_valid_symbol(symbol):
+        return invalid_symbol_response()
     try:
         symbol = symbol.upper()
 
@@ -470,8 +512,11 @@ def get_insider_trading(symbol):
 
 
 @market_bp.route('/market/analyst-ratings/<symbol>')
+@rate_limit('analyst-ratings', 60)
 def get_analyst_ratings(symbol):
     """Get current analyst ratings and price targets from Finnhub API"""
+    if not is_valid_symbol(symbol):
+        return invalid_symbol_response()
     try:
         symbol = symbol.upper()
 
@@ -553,14 +598,16 @@ def get_sectors_batch():
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    data = request.get_json()
-    symbols = data.get('symbols', [])
+    data = request.get_json(silent=True)
+    symbols = data.get('symbols', []) if isinstance(data, dict) else []
 
     if not symbols or not isinstance(symbols, list):
         return jsonify({'error': 'Please provide a list of symbols'}), 400
 
     sectors = {}
-    for symbol in symbols:
+    for symbol in symbols[:_MAX_SECTOR_SYMBOLS]:
+        if not is_valid_symbol(symbol):
+            continue
         try:
             symbol = symbol.upper()
             info = yahoo_finance_api.get_info(symbol)
@@ -576,9 +623,38 @@ def get_sectors_batch():
     return jsonify(sectors)
 
 
+_SCREENER_TYPES = {
+    'upcoming-earnings', 'daily-price-jumps', 'daily-price-dips',
+    'analyst-picks', 'highest-implied-volatility',
+}
+
+
 @market_bp.route('/screener/<screener_type>', methods=['GET'])
+@rate_limit('screener', 30)
 def stock_screener(screener_type):
     """Return a ranked list of stocks for a given screener category."""
+    if screener_type not in _SCREENER_TYPES:
+        return jsonify({'error': 'Unknown screener type'}), 400
+
+    def load():
+        try:
+            return _run_screener(screener_type)
+        except Exception as e:
+            logger.error("Screener error (%s): %s", screener_type, type(e).__name__)
+            return None
+
+    try:
+        results = _screener_cache.get_or_load(screener_type, load)
+    except CacheBusy:
+        return jsonify({'error': 'Screener is still loading, please try again shortly'}), 503
+
+    if results is None:
+        return jsonify({'error': 'Could not fetch market data'}), 502
+    return jsonify({'screener': screener_type, 'results': results})
+
+
+def _run_screener(screener_type):
+    """Ranked rows for a known screener type, or None if no data came back."""
     STOCK_UNIVERSE = [
         'AAPL', 'MSFT', 'NVDA', 'AMZN', 'META', 'GOOGL', 'TSLA', 'AVGO',
         'JPM', 'LLY', 'V', 'UNH', 'XOM', 'MA', 'JNJ', 'PG', 'COST', 'HD',
@@ -588,108 +664,101 @@ def stock_screener(screener_type):
         'F', 'GM', 'UBER', 'LYFT', 'SHOP', 'SQ', 'PYPL', 'COIN', 'MSTR',
     ]
 
-    try:
-        import yfinance as yf
+    import yfinance as yf
 
-        if screener_type == 'upcoming-earnings':
-            earnings_raw = finnhub_api.get_earnings_calendar()
-            results = []
-            for item in (earnings_raw or [])[:20]:
-                results.append({
-                    'symbol': item.get('symbol', ''),
-                    'name': item.get('symbol', ''),
-                    'earnings_date': item.get('date', item.get('earnings_date', '')),
-                    'estimate': item.get('epsEstimate', item.get('estimate')),
-                    'hour': item.get('hour', ''),
-                })
-            results.sort(key=lambda x: x['earnings_date'])
-            return jsonify({'screener': screener_type, 'results': results[:20]})
-
-        # For price-based screeners fetch 2d of data in batch
-        data = yf.download(STOCK_UNIVERSE, period='2d', progress=False, threads=True)
-        closes = data.get('Close', data.get('Adj Close'))
-        volumes = data.get('Volume')
-
-        if closes is None:
-            return jsonify({'error': 'Could not fetch market data'}), 502
-
+    if screener_type == 'upcoming-earnings':
+        earnings_raw = _get_earnings_raw()
         results = []
-        for symbol in STOCK_UNIVERSE:
+        for item in (earnings_raw or [])[:20]:
+            results.append({
+                'symbol': item.get('symbol', ''),
+                'name': item.get('symbol', ''),
+                'earnings_date': item.get('date', item.get('earnings_date', '')),
+                'estimate': item.get('epsEstimate', item.get('estimate')),
+                'hour': item.get('hour', ''),
+            })
+        results.sort(key=lambda x: x['earnings_date'])
+        return results[:20] or None
+
+    # For price-based screeners fetch 2d of data in batch
+    data = yf.download(STOCK_UNIVERSE, period='2d', progress=False, threads=True)
+    closes = data.get('Close', data.get('Adj Close'))
+    volumes = data.get('Volume')
+
+    if closes is None:
+        return None
+
+    results = []
+    for symbol in STOCK_UNIVERSE:
+        try:
+            sym_closes = closes[symbol].dropna() if symbol in closes.columns else None
+            if sym_closes is None or len(sym_closes) < 2:
+                continue
+            prev = float(sym_closes.iloc[-2])
+            curr = float(sym_closes.iloc[-1])
+            if prev == 0:
+                continue
+            change_pct = round((curr - prev) / prev * 100, 2)
+            vol = 0
+            if volumes is not None and symbol in volumes.columns:
+                vol_vals = volumes[symbol].dropna()
+                if len(vol_vals) > 0:
+                    vol = int(vol_vals.iloc[-1])
+            results.append({
+                'symbol': symbol,
+                'name': symbol,
+                'price': round(curr, 2),
+                'change_pct': change_pct,
+                'volume': vol,
+            })
+        except Exception:
+            continue
+
+    if screener_type == 'daily-price-jumps':
+        results.sort(key=lambda x: x['change_pct'], reverse=True)
+    elif screener_type == 'daily-price-dips':
+        results.sort(key=lambda x: x['change_pct'])
+    elif screener_type == 'analyst-picks':
+        # Enrich with finnhub consensus, keep buy-rated stocks
+        enriched = []
+        for r in results:
             try:
-                sym_closes = closes[symbol].dropna() if symbol in closes.columns else None
-                if sym_closes is None or len(sym_closes) < 2:
-                    continue
-                prev = float(sym_closes.iloc[-2])
-                curr = float(sym_closes.iloc[-1])
-                if prev == 0:
-                    continue
-                change_pct = round((curr - prev) / prev * 100, 2)
-                vol = 0
-                if volumes is not None and symbol in volumes.columns:
-                    vol_vals = volumes[symbol].dropna()
-                    if len(vol_vals) > 0:
-                        vol = int(vol_vals.iloc[-1])
-                results.append({
-                    'symbol': symbol,
-                    'name': symbol,
-                    'price': round(curr, 2),
-                    'change_pct': change_pct,
-                    'volume': vol,
-                })
+                recs = finnhub_api.get_recommendation_trends(r['symbol'])
+                if recs:
+                    latest = recs[0]
+                    strong_buy = latest.get('strongBuy', 0)
+                    buy = latest.get('buy', 0)
+                    hold = latest.get('hold', 0)
+                    sell = latest.get('sell', 0)
+                    strong_sell = latest.get('strongSell', 0)
+                    total = strong_buy + buy + hold + sell + strong_sell
+                    buy_score = (strong_buy * 2 + buy) / max(total, 1)
+                    r['buy_score'] = round(buy_score, 2)
+                    r['consensus'] = 'BUY' if (strong_buy + buy) > (hold + sell + strong_sell) else 'HOLD'
+                    enriched.append(r)
             except Exception:
                 continue
+        enriched.sort(key=lambda x: x.get('buy_score', 0), reverse=True)
+        return enriched[:20] or None
+    elif screener_type == 'highest-implied-volatility':
+        # Use beta as IV proxy since full options chain is slow
+        iv_results = []
+        tickers = yf.Tickers(' '.join(STOCK_UNIVERSE[:25]))
+        for symbol in STOCK_UNIVERSE[:25]:
+            try:
+                info = tickers.tickers[symbol].info
+                beta = info.get('beta', None)
+                if beta is not None:
+                    row = next((r for r in results if r['symbol'] == symbol), None)
+                    if row:
+                        row['implied_volatility'] = round(abs(beta) * 30, 1)
+                        iv_results.append(row)
+            except Exception:
+                continue
+        iv_results.sort(key=lambda x: x.get('implied_volatility', 0), reverse=True)
+        return iv_results[:20] or None
 
-        if screener_type == 'daily-price-jumps':
-            results.sort(key=lambda x: x['change_pct'], reverse=True)
-        elif screener_type == 'daily-price-dips':
-            results.sort(key=lambda x: x['change_pct'])
-        elif screener_type == 'analyst-picks':
-            # Enrich with finnhub consensus, keep buy-rated stocks
-            enriched = []
-            for r in results:
-                try:
-                    recs = finnhub_api.get_recommendation_trends(r['symbol'])
-                    if recs:
-                        latest = recs[0]
-                        strong_buy = latest.get('strongBuy', 0)
-                        buy = latest.get('buy', 0)
-                        hold = latest.get('hold', 0)
-                        sell = latest.get('sell', 0)
-                        strong_sell = latest.get('strongSell', 0)
-                        total = strong_buy + buy + hold + sell + strong_sell
-                        buy_score = (strong_buy * 2 + buy) / max(total, 1)
-                        r['buy_score'] = round(buy_score, 2)
-                        r['consensus'] = 'BUY' if (strong_buy + buy) > (hold + sell + strong_sell) else 'HOLD'
-                        enriched.append(r)
-                except Exception:
-                    continue
-            enriched.sort(key=lambda x: x.get('buy_score', 0), reverse=True)
-            return jsonify({'screener': screener_type, 'results': enriched[:20]})
-        elif screener_type == 'highest-implied-volatility':
-            # Use beta as IV proxy since full options chain is slow
-            iv_results = []
-            tickers = yf.Tickers(' '.join(STOCK_UNIVERSE[:25]))
-            for symbol in STOCK_UNIVERSE[:25]:
-                try:
-                    info = tickers.tickers[symbol].info
-                    beta = info.get('beta', None)
-                    if beta is not None:
-                        row = next((r for r in results if r['symbol'] == symbol), None)
-                        if row:
-                            row['implied_volatility'] = round(abs(beta) * 30, 1)
-                            iv_results.append(row)
-                except Exception:
-                    continue
-            iv_results.sort(key=lambda x: x.get('implied_volatility', 0), reverse=True)
-            return jsonify({'screener': screener_type, 'results': iv_results[:20]})
-        else:
-            return jsonify({'error': f'Unknown screener type: {screener_type}'}), 400
-
-        return jsonify({'screener': screener_type, 'results': results[:20]})
-
-    except Exception as e:
-        logger.error("Screener error (%s): %s", screener_type, e)
-        return jsonify({'error': 'Failed to fetch screener data', 'detail': str(e)}), 500
+    return results[:20] or None
 
 
 @market_bp.route('/stocks/correlation', methods=['POST'])
@@ -699,8 +768,8 @@ def get_stock_correlation():
     if not user:
         return jsonify({'error': 'Authentication required'}), 401
 
-    data = request.get_json()
-    symbols = data.get('symbols', [])
+    data = request.get_json(silent=True)
+    symbols = data.get('symbols', []) if isinstance(data, dict) else []
 
     if not symbols or not isinstance(symbols, list):
         return jsonify({'error': 'Please provide a list of symbols'}), 400
@@ -715,8 +784,8 @@ def get_stock_correlation():
 
     clean_symbols = []
     for s in symbols:
-        s = s.upper().strip()
-        if re.match(r'^[A-Z]{1,5}$', s):
+        s = s.upper().strip() if isinstance(s, str) else ''
+        if is_valid_symbol(s):
             clean_symbols.append(s)
 
     if len(clean_symbols) < 2:

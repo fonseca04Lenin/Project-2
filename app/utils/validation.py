@@ -151,3 +151,103 @@ def validate_search_length(query: str, min_length: int = 2, max_length: int = 10
     query_length = len(query.strip())
     
     return min_length <= query_length <= max_length
+
+
+# ---------------------------------------------------------------------------
+# Strict validators: reject bad input instead of silently rewriting it
+# ---------------------------------------------------------------------------
+
+# AAPL, BRK.B, BRK-B, ^GSPC, BTC-USD, RELIANCE.NS, EURUSD=X. Symbols become
+# Firestore document IDs and cache keys, so nothing else gets through.
+_SYMBOL_RE = re.compile(r'\^?[A-Z0-9]{1,10}([.\-=][A-Z0-9]{1,4})?')
+_THREAD_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
+
+MAX_SYMBOL_LENGTH = 15
+MAX_CHAT_MESSAGE_LENGTH = 4000
+MAX_THREAD_TITLE_LENGTH = 100
+MAX_STOCK_NOTE_LENGTH = 5000
+MAX_PRICE = 1e12
+MAX_BATCH_UPDATES = 500
+
+
+class ValidationError(ValueError):
+    """Bad client input. The message is safe to return to the client."""
+
+
+def normalize_symbol(value):
+    """Upper-cased symbol, or None if the value is not a valid one."""
+    if not isinstance(value, str):
+        return None
+    symbol = value.strip().lstrip('$').upper()
+    if len(symbol) > MAX_SYMBOL_LENGTH or not _SYMBOL_RE.fullmatch(symbol):
+        return None
+    return symbol
+
+
+def is_valid_thread_id(value) -> bool:
+    return isinstance(value, str) and bool(_THREAD_ID_RE.fullmatch(value))
+
+
+def clean_text(value, field: str, max_length: int, required: bool = False) -> str:
+    """Stripped string, checked for type and length."""
+    if not isinstance(value, str):
+        raise ValidationError(f'{field} must be text')
+    value = value.strip()
+    if required and not value:
+        raise ValidationError(f'{field} cannot be empty')
+    if len(value) > max_length:
+        raise ValidationError(f'{field} is too long (max {max_length} characters)')
+    return value
+
+
+def positive_price(value, field: str) -> float:
+    """A finite number above zero. Rejects booleans, nan and inf."""
+    error = ValidationError(f'{field} must be a positive number')
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise error
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        raise error
+    if not 0 < number <= MAX_PRICE:  # also False for nan
+        raise error
+    return number
+
+
+# The only watchlist fields a client may set. symbol, added_at, original_price
+# and last_updated belong to the server.
+WATCHLIST_EDITABLE_FIELDS = (
+    'company_name', 'category', 'notes', 'priority', 'tags',
+    'target_price', 'stop_loss', 'alert_enabled',
+)
+
+
+def _watchlist_value(field: str, value):
+    if field == 'company_name':
+        return clean_text(value, field, 100, required=True)
+    if field == 'category':
+        return clean_text(value, field, 100) or 'General'
+    if field == 'notes':
+        return clean_text(value, field, 1000)
+    if field == 'priority':
+        if value not in ('low', 'medium', 'high'):
+            raise ValidationError('priority must be low, medium or high')
+        return value
+    if field == 'tags':
+        if not isinstance(value, list) or len(value) > 20:
+            raise ValidationError('tags must be a list of at most 20 items')
+        return [clean_text(tag, 'tag', 30, required=True) for tag in value]
+    if field in ('target_price', 'stop_loss'):
+        return None if value is None else positive_price(value, field)
+    if not isinstance(value, bool):  # alert_enabled
+        raise ValidationError(f'{field} must be true or false')
+    return value
+
+
+def validate_watchlist_fields(fields) -> dict:
+    """Checks a client's watchlist edit and returns the cleaned values."""
+    if not isinstance(fields, dict) or not fields:
+        raise ValidationError('No fields to update')
+    if any(field not in WATCHLIST_EDITABLE_FIELDS for field in fields):
+        raise ValidationError('Only these fields can be changed: ' + ', '.join(WATCHLIST_EDITABLE_FIELDS))
+    return {field: _watchlist_value(field, value) for field, value in fields.items()}

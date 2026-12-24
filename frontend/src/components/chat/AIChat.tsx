@@ -170,19 +170,21 @@ export default function AIChat() {
                 const lower = String(d.response).toLowerCase();
                 if (lower.includes('watchlist') && (lower.includes('added') || lower.includes('removed'))) setTimeout(() => events.emit(EVT.WATCHLIST_REFRESH), 500);
             } else {
-                fail(d.error || d.response || 'Sage could not answer that.');
+                fail(d.response || d.error || 'Sage could not answer that.');
             }
         } catch (e: any) {
             setTyping(false);
             const body = e?.body || {};
-            if (e?.status === 429 || body.error === 'daily_limit_reached') {
+            if (body.error === 'hourly_limit_reached') {
+                fail(body.message);
+            } else if (e?.status === 429 || body.error === 'daily_limit_reached') {
                 const reason = body.message || 'You’ve used all your AI messages for today. Upgrade for more.';
                 if (body.usage) setUsage({ used: body.usage.used, limit: body.usage.limit, tier: body.usage.tier, canSend: false });
                 else setUsage((u) => (u ? { ...u, canSend: false } : u));
                 events.emit(EVT.UPGRADE_SHOW, { reason });
                 fail(reason);
             } else {
-                fail(body.error || e?.message || 'Could not reach the AI service.');
+                fail(body.response || body.error || e?.message || 'Could not reach the AI service.');
             }
         }
     };
@@ -200,7 +202,7 @@ export default function AIChat() {
                         <div key={t.thread_id} className={`thread ${t.thread_id === cur ? 'on' : ''}`} onClick={() => switchThread(t.thread_id)} role="button" tabIndex={0}
                             onKeyDown={(e) => { if (e.key === 'Enter') switchThread(t.thread_id); }}>
                             {renaming === t.thread_id ? (
-                                <input autoFocus className="input" style={{ height: 30, fontSize: 14 }} value={renameVal} onChange={(e) => setRenameVal(e.target.value)} onClick={(e) => e.stopPropagation()}
+                                <input autoFocus className="input" style={{ height: 30, fontSize: 14 }} value={renameVal} maxLength={100} onChange={(e) => setRenameVal(e.target.value)} onClick={(e) => e.stopPropagation()}
                                     onBlur={() => commitRename(t.thread_id)} onKeyDown={(e) => { if (e.key === 'Enter') commitRename(t.thread_id); if (e.key === 'Escape') setRenaming(null); }} aria-label="Conversation name" />
                             ) : (
                                 <span style={{ minWidth: 0 }}><span className="tt" style={{ display: 'block' }}>{t.title || 'New Chat'}</span><small>{threadDate(t.last_updated)}</small></span>
@@ -255,7 +257,7 @@ export default function AIChat() {
                 )}
                 <div className="composer">
                     <form onSubmit={(e) => { e.preventDefault(); send(); }}>
-                        <textarea ref={inputRef} rows={1} value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about a stock, your watchlist or a term" aria-label="Message"
+                        <textarea ref={inputRef} rows={1} maxLength={4000} value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about a stock, your watchlist or a term" aria-label="Message"
                             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
                         <button className="btn go" disabled={!input.trim() || typing} aria-label="Send">Send ↵</button>
                     </form>

@@ -318,7 +318,7 @@ function Notes({ symbol, inWatchlist, initial }: { symbol: string; inWatchlist: 
     if (!currentUser) return <p className="small muted">Sign in to keep notes on {symbol}.</p>;
     return (
         <>
-            <textarea className="note" value={text} placeholder={`Why are you watching ${symbol}? What would change your mind?`} aria-label={`Notes on ${symbol}`}
+            <textarea className="note" value={text} maxLength={inWatchlist ? 1000 : 5000} placeholder={`Why are you watching ${symbol}? What would change your mind?`} aria-label={`Notes on ${symbol}`}
                 onChange={(e) => { const v = e.target.value; setText(v); setStatus('idle'); clearTimeout(timer.current); timer.current = window.setTimeout(() => save(v), 1200); }}
                 onBlur={() => { clearTimeout(timer.current); save(text); }}
                 onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { clearTimeout(timer.current); save(text); } }} />
