@@ -111,7 +111,7 @@ function ScreenerTab() {
         const v: any = (r as any)[meta.metric];
         if (v == null) return '—';
         if (meta.metric === 'change_pct') { const n = +v; return <span className={`blk ${n >= 0 ? 'up' : 'down'}`}>{pct(n)}</span>; }
-        if (meta.metric === 'buy_score') return `${Math.round(+v * 100)}%`;
+        if (meta.metric === 'buy_score') return `${(+v).toFixed(2)} / 2`;
         if (meta.metric === 'implied_volatility') return `${v}%`;
         return String(v);
     };

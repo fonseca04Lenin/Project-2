@@ -269,15 +269,19 @@ def test_watchlist_edits_the_frontend_sends_still_work(client, signed_in):
 
 def test_watchlist_add_passes_validated_fields(client, signed_in):
     stock = MagicMock(price=5.0)
+    stock.name = "BRK.B"  # Alpaca often only knows the ticker
     with patch("app.routes.watchlist.ensure_watchlist_service") as ensure, \
          patch("app.routes.watchlist.rate_limiter"), \
-         patch("app.routes.watchlist.get_stock_alpaca_only", return_value=(stock, "alpaca")):
+         patch("app.routes.watchlist.yahoo_finance_api") as yahoo, \
+         patch("app.routes.watchlist.get_stock_alpaca_only", return_value=(stock, "alpaca")) as lookup:
+        yahoo.get_info.return_value = {"longName": "Berkshire Hathaway Inc."}
         ensure.return_value.add_stock.return_value = {"success": True}
         response = client.post("/api/watchlist", json={
-            "symbol": "brk.b", "category": "Value", "original_price": 1, "added_at": "x"})
+            "symbol": "brk-b", "category": "Value", "original_price": 1, "added_at": "x"})
     assert response.status_code == 200
     ensure.return_value.add_stock.assert_called_once_with(
-        signed_in.id, "BRK.B", "BRK.B", current_price=5.0, category="Value")
+        signed_in.id, "BRK.B", "Berkshire Hathaway Inc.", current_price=5.0, category="Value")
+    lookup.assert_called_once_with("BRK.B")
 
 
 def test_bad_stored_symbol_is_replaced_by_the_document_id():

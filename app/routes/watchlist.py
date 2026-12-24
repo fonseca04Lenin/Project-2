@@ -14,6 +14,7 @@ from app.services.services import (
     get_stock_alpaca_only,
     yahoo_finance_api, company_info_service,
 )
+from app.services.stock import to_alpaca_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -111,12 +112,14 @@ def add_to_watchlist():
     if not symbol:
         return _bad_request('Invalid stock symbol format')
 
+    symbol = to_alpaca_symbol(symbol)
+
     fields = {k: data[k] for k in WATCHLIST_EDITABLE_FIELDS if data.get(k) not in (None, '')}
     try:
         fields = validate_watchlist_fields(fields) if fields else {}
     except ValidationError as e:
         return _bad_request(str(e))
-    company_name = fields.pop('company_name', symbol)
+    company_name = fields.pop('company_name', None)
 
     try:
         logger.info("POST watchlist request - User: %s, Symbol: %s, Company: %s", user.id, symbol, company_name)
@@ -134,6 +137,9 @@ def add_to_watchlist():
         except Exception as price_error:
             logger.error("Error getting current price for %s from Alpaca: %s", symbol, price_error)
             return jsonify({'error': f'Failed to fetch stock data for {symbol}. Please try again later.'}), 500
+
+        if not company_name:
+            company_name = _lookup_company_name(symbol, stock.name)
 
         service = ensure_watchlist_service()
 
@@ -155,6 +161,20 @@ def add_to_watchlist():
     except Exception as e:
         logger.error("Error adding stock to watchlist: %s", e)
         return jsonify({'error': f'Failed to add {symbol} to watchlist'}), 500
+
+
+def _lookup_company_name(symbol, alpaca_name):
+    """Company name for a new watchlist entry. Alpaca's data API often only
+    knows the ticker, so ask Yahoo, and keep the ticker if that fails."""
+    if alpaca_name and alpaca_name != symbol:
+        return alpaca_name[:100]
+    try:
+        info = run_with_timeout(lambda: yahoo_finance_api.get_info(symbol), 5, f"company name {symbol}") or {}
+        name = info.get('longName') or info.get('shortName')
+    except Exception as e:
+        logger.warning("Company name lookup failed for %s: %s", symbol, type(e).__name__)
+        name = None
+    return name[:100] if isinstance(name, str) and name.strip() else symbol
 
 
 @watchlist_bp.route('/<symbol>', methods=['DELETE'])
